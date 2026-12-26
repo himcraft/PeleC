@@ -9,14 +9,20 @@ function(build_pele_exe pele_exe_name pele_physics_lib_name)
                           "${CLANG_TIDY_EXE};--config-file=${CMAKE_SOURCE_DIR}/.clang-tidy")
   endif()
 
+  # A case may build another case's problem sources (a mechanism variant)
+  # by setting PELE_PROB_DIR before include(BuildExeAndLib).
+  if(NOT DEFINED PELE_PROB_DIR)
+    set(PELE_PROB_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+  endif()
+
   target_sources(${pele_exe_name}
      PRIVATE
-       prob_parm.H
-       prob.H
-       prob.cpp
+       ${PELE_PROB_DIR}/prob_parm.H
+       ${PELE_PROB_DIR}/prob.H
+       ${PELE_PROB_DIR}/prob.cpp
   )
 
-  target_include_directories(${pele_exe_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(${pele_exe_name} PRIVATE ${PELE_PROB_DIR})
   target_include_directories(${pele_exe_name} PRIVATE ${SRC_DIR})
   target_include_directories(${pele_exe_name} PRIVATE ${CMAKE_BINARY_DIR})
   target_include_directories(${pele_exe_name} PRIVATE ${CMAKE_SOURCE_DIR}/Source/Params/param_includes)
@@ -87,7 +93,7 @@ function(build_pele_exe pele_exe_name pele_physics_lib_name)
 
   if(PELE_PHYSICS_ENABLE_SPRAY)
     target_sources(${pele_exe_name} PRIVATE
-                   SprayParticlesInitInsert.cpp
+                   ${PELE_PROB_DIR}/SprayParticlesInitInsert.cpp
                    ${SRC_DIR}/Particle.cpp)
   endif()
 
@@ -108,9 +114,6 @@ function(build_pele_exe pele_exe_name pele_physics_lib_name)
     target_compile_definitions(${pele_exe_name} PRIVATE PELE_USE_MASA)
     target_sources(${pele_exe_name} PRIVATE ${SRC_DIR}/MMS.cpp)
     target_link_libraries(${pele_exe_name} PRIVATE MASA::MASA)
-    if(PELE_ENABLE_FPE_TRAP_FOR_TESTS)
-      set_source_files_properties(${SRC_DIR}/PeleC.cpp PROPERTIES COMPILE_DEFINITIONS PELE_ENABLE_FPE_TRAP)
-    endif()
   endif()
 
   if(NOT "${pele_exe_name}" STREQUAL "${PROJECT_NAME}-UnitTests")

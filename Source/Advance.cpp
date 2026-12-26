@@ -85,15 +85,18 @@ PeleC::do_mol_advance(
 
   // Compute S^{n} = MOLRhs(U^{n})
   if (verbose != 0) {
-    amrex::Print() << "... Computing MOL source term at t^{n} " << std::endl;
+    amrex::Print() << "... Computing MOL source term at t^{n} \n";
   }
 
   int nGrow_FP_border = numGrow() + nGrowF;
 #ifdef PELE_USE_SPRAY
   const int spray_state_ghosts = sprayStateGhosts(amr_ncycle);
   nGrow_FP_border = amrex::max<int>(nGrow_FP_border, spray_state_ghosts);
-  AMREX_ASSERT(Sborder.nGrow() >= nGrow_FP_border);
 #endif
+  // Fill the padded layer too: the solver's outermost read layer differences
+  // against it (see nscbc_border_pad).
+  nGrow_FP_border += nscbc_border_pad();
+  AMREX_ASSERT(Sborder.nGrow() >= nGrow_FP_border);
 
   FillPatcherFill(Sborder, 0, NVAR, nGrow_FP_border, time, State_Type, 0);
   amrex::Real reflux_factor = 0.5;
@@ -126,7 +129,7 @@ PeleC::do_mol_advance(
 
   // Compute S^{n+1} = MOLRhs(U^{n+1,*})
   if (verbose != 0) {
-    amrex::Print() << "... Computing MOL source term at t^{n+1} " << std::endl;
+    amrex::Print() << "... Computing MOL source term at t^{n+1} \n";
   }
 
   FillPatcherFill(Sborder, 0, NVAR, nGrow_FP_border, time + dt, State_Type, 0);
@@ -171,7 +174,7 @@ PeleC::do_mol_advance(
     for (int mol_iter = 2; mol_iter <= mol_iters; ++mol_iter) {
       if (verbose != 0) {
         amrex::Print() << "... Re-computing MOL source term at t^{n+1} (iter = "
-                       << mol_iter << " of " << mol_iters << ")" << std::endl;
+                       << mol_iter << " of " << mol_iters << ")\n";
       }
 
       FillPatcherFill(
@@ -267,9 +270,14 @@ PeleC::do_sdc_iteration(
     const int spray_state_ghosts = sprayStateGhosts(amr_ncycle);
     fill_Sborder = true;
     nGrow_FP_border = amrex::max<int>(nGrow_FP_border, spray_state_ghosts);
-    AMREX_ASSERT(Sborder.nGrow() >= nGrow_FP_border);
   }
 #endif
+  // Fill the padded layer too: the solver's outermost read layer differences
+  // against it (see nscbc_border_pad).
+  if (fill_Sborder) {
+    nGrow_FP_border += nscbc_border_pad();
+    AMREX_ASSERT(Sborder.nGrow() >= nGrow_FP_border);
+  }
 
   if (fill_Sborder) {
     FillPatcherFill(Sborder, 0, NVAR, nGrow_FP_border, time, State_Type, 0);
@@ -289,7 +297,7 @@ PeleC::do_sdc_iteration(
     // cells, and we may want to reuse what we fill-patched for hydro
     if (do_diffuse) {
       if (verbose != 0) {
-        amrex::Print() << "... Computing diffusion terms at t^(n)" << std::endl;
+        amrex::Print() << "... Computing diffusion terms at t^(n)\n";
       }
       AMREX_ASSERT(
         !do_mol); // Currently this combo only managed through MOL integrator
@@ -321,8 +329,17 @@ PeleC::do_sdc_iteration(
   // Now update t_new sources (diffusion separate because it requires a fill
   // patch)
   if (do_diffuse || do_spray_particles) {
-    int nGrowDiff = numGrow();
+    int nGrowDiff = numGrow() + nscbc_border_pad();
     if (do_spray_particles && level > 0) {
+      nGrowDiff = amrex::max<int>(nGrowDiff, nGrow_FP_border);
+    }
+    // With transverse terms the characteristic fill reads tangential
+    // neighbours one layer beyond each ghost.  On a fine level
+    // FillPatcherFill refreshes only the requested layers, so a narrower
+    // fill than the t^n one would read t^n data there: fill as wide.  Any
+    // layer of Sborder beyond nGrow_FP_border is past the padded one, so
+    // nothing the solver reads differences against it.
+    if (bc_nscbc && (bc_nscbc_beta < 1.0) && (level > 0) && fill_Sborder) {
       nGrowDiff = amrex::max<int>(nGrowDiff, nGrow_FP_border);
     }
     FillPatcherFill(Sborder, 0, NVAR, nGrowDiff, time + dt, State_Type, 0);
@@ -330,7 +347,7 @@ PeleC::do_sdc_iteration(
   if (do_diffuse) {
     if (verbose != 0) {
       amrex::Print() << "... Computing diffusion terms at t^(n+1,"
-                     << sub_iteration + 1 << ")" << std::endl;
+                     << sub_iteration + 1 << ")\n";
     }
     amrex::Real reflux_factor_new = sub_iteration == sub_ncycle - 1 ? 0.5 : 0;
     getMOLSrcTerm(Sborder, *new_sources[diff_src], time, dt, reflux_factor_new);

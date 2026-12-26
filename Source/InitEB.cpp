@@ -24,6 +24,9 @@ PeleC::init_eb()
 
   // Set up CC signed distance container to control EB refinement
   initialize_signed_distance();
+
+  // Covered-cell mask of the characteristic boundary band (once per level)
+  nscbc_init_eb_mask();
 }
 
 // Set up PeleC EB Datastructures from AMReX EB2 constructs
@@ -35,7 +38,7 @@ void
 PeleC::initialize_eb2_structs()
 {
   BL_PROFILE("PeleC::initialize_eb2_structs()");
-  amrex::Print() << "Initializing EB2 structs" << std::endl;
+  amrex::Print() << "Initializing EB2 structs\n";
 
   static_assert(
     std::is_standard_layout_v<EBBndryGeom>,
@@ -70,7 +73,7 @@ PeleC::initialize_eb2_structs()
     amrex::Print() << "Using least-squares stencil for the EB gradient\n";
   } else {
     amrex::Print() << "Unknown or unspecified EB gradient stencil type:" << bgs
-                   << std::endl;
+                   << '\n';
     amrex::Abort();
   }
 
@@ -89,7 +92,7 @@ PeleC::initialize_eb2_structs()
       auto const& flag_arr = flags.const_array(mfi);
 
       const auto nallcells = static_cast<int>(tbox.numPts());
-      amrex::Gpu::DeviceVector<int> cutcell_offset(nallcells, 0);
+      amrex::Gpu::AsyncVector<int> cutcell_offset(nallcells, 0);
       auto* d_cutcell_offset = cutcell_offset.data();
       const auto ncutcells = amrex::Scan::PrefixSum<int>(
         nallcells,
@@ -144,7 +147,7 @@ PeleC::initialize_eb2_structs()
       } else {
         amrex::Print()
           << "Unknown or unspecified boundary gradient stencil type:" << bgs
-          << std::endl;
+          << '\n';
         amrex::Abort();
       }
 
@@ -221,7 +224,7 @@ PeleC::initialize_eb2_structs()
       }
 
     } else {
-      amrex::Print() << "unknown (or multivalued) fab type" << std::endl;
+      amrex::Print() << "unknown (or multivalued) fab type\n";
       amrex::Abort();
     }
   }
@@ -245,7 +248,7 @@ PeleC::initialize_eb2_structs()
         const auto facecent_arr = (*facecent[dir])[mfi].const_array();
         const auto fbox = amrex::surroundingNodes(tbox, dir);
         const auto nallfaces = static_cast<int>(fbox.numPts());
-        amrex::Gpu::DeviceVector<int> cutfaces_offset(nallfaces, 0);
+        amrex::Gpu::AsyncVector<int> cutfaces_offset(nallfaces, 0);
         auto* d_cutface_offset = cutfaces_offset.data();
         const auto ncutfaces = amrex::Scan::PrefixSum<int>(
           nallfaces,
@@ -386,21 +389,30 @@ initialize_EB2(
 {
   BL_PROFILE("PeleC::initialize_EB2()");
 
-  amrex::Print() << "Initializing EB2" << std::endl;
+  amrex::Print() << "Initializing EB2\n";
   amrex::ParmParse ppeb2("eb2");
 
   std::string geom_type("all_regular");
   ppeb2.query("geom_type", geom_type);
 
+  // The geometry is generated on eb_max_level. EB always coarsens and refines
+  // by a factor of 2, so count the factor 2 levels needed below eb_max_level
+  // (down to AMR level 0) and above it (up to max_level).
   int max_coarsening_level = 0;
+  int num_fine_levels = 0;
   for (int lev = 0; lev < max_level; ++lev) {
-    // Since EB always coarsens by a factor of 2
+    int nlevs = 0;
     if (ref_ratio[lev] == 2) {
-      max_coarsening_level += 1;
+      nlevs = 1;
     } else if (ref_ratio[lev] == 4) {
-      max_coarsening_level += 2;
+      nlevs = 2;
     } else {
       amrex::Abort("initalize_EB2: Refinement ratio must be 2 or 4");
+    }
+    if (lev < eb_max_level) {
+      max_coarsening_level += nlevs;
+    } else {
+      num_fine_levels += nlevs;
     }
   }
 
@@ -424,7 +436,7 @@ initialize_EB2(
   // above.
   // EY: This condition is not acceptable in AMReX with stl format
   if ((geom_type != "chkfile") && (geom_type != "stl")) {
-    amrex::EB2::addFineLevels(max_level - eb_max_level);
+    amrex::EB2::addFineLevels(num_fine_levels);
   } else {
     // The AMReX implementation for these does not support addFineLevels
     AMREX_ALWAYS_ASSERT(max_level == eb_max_level);
@@ -636,7 +648,7 @@ PeleC::extend_signed_distance(
 void
 PeleC::InitialRedistribution(
   const amrex::Real time,
-  const amrex::Vector<amrex::BCRec> bcs,
+  const amrex::Vector<amrex::BCRec>& bcs,
   amrex::MultiFab& S_new)
 {
   BL_PROFILE("PeleC::InitialRedistribution()");
@@ -648,7 +660,7 @@ PeleC::InitialRedistribution(
   }
 
   if (verbose != 0) {
-    amrex::Print() << "Doing initial redistribution... " << std::endl;
+    amrex::Print() << "Doing initial redistribution... \n";
   }
 
   // Initial data are set at new time step

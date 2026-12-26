@@ -54,10 +54,8 @@ PeleC::fill_ext_source(
   auto const& Farrs = ext_src.arrays();
   auto const& flagarrs = flags.const_arrays();
   const amrex::IntVect ngs(ng);
-  amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> ext_force = {0.0};
-  for (int i = 0; i < static_cast<int>(external_forcing.size()); i++) {
-    ext_force[i] = external_forcing[i];
-  }
+  // A local copy: the device lambda can't capture the static member
+  const auto ext_force = external_forcing;
   amrex::ParallelFor(
     ext_src, ngs, [=] AMREX_GPU_DEVICE(int nbx, int i, int j, int k) noexcept {
       if (!flagarrs[nbx](i, j, k).isCovered()) {
@@ -72,7 +70,9 @@ PeleC::fill_ext_source(
     });
   amrex::Gpu::synchronize();
 
-  const ProbParmDevice* lprobparm = PeleC::d_prob_parm_device;
+  // problem_modify_ext_sources runs on the host, so give it the host copy of
+  // the problem parameters. The device copy is not readable from the host.
+  const ProbParmDevice* lprobparm = PeleC::h_prob_parm_device;
   const auto geomdata = geom.data();
   ProblemSpecificFunctions::problem_modify_ext_sources(
     time, dt, state_old, state_new, ext_src, ng, geomdata, *lprobparm);

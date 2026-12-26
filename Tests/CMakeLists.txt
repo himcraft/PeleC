@@ -3,6 +3,7 @@
 #=============================================================================
 
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/CTestCustom.cmake ${CMAKE_BINARY_DIR}/CTestCustom.cmake)
+include(${CMAKE_SOURCE_DIR}/Submodules/PelePhysics/Support/testing/PeleTesting.cmake)
 
 if(PELE_ENABLE_FCOMPARE_FOR_TESTS)
   if("${PELE_REFERENCE_GOLDS_DIRECTORY}" STREQUAL "")
@@ -70,11 +71,11 @@ macro(setup_test)
       set(RUNTIME_OPTIONS "${RUNTIME_OPTIONS} amr.plot_files_output=0")
     endif()
 
-    if(PELE_ENABLE_FPE_TRAP_FOR_TESTS AND (NOT APPLE))
-      set(RUNTIME_OPTIONS "${RUNTIME_OPTIONS} amrex.signal_handling=1 amrex.fpe_trap_invalid=1 amrex.fpe_trap_zero=1 amrex.fpe_trap_overflow=1")
-    else()
-      set(RUNTIME_OPTIONS "${RUNTIME_OPTIONS} amrex.signal_handling=0")
-    endif()
+    # FPE traps when the code is built for them (AMReX_TESTING, or a GCC
+    # Debug build), and not on macOS: PelePhysics' pele_fpe_options
+    pele_fpe_options(fpe)
+    list(JOIN fpe " " fpe)
+    set(RUNTIME_OPTIONS "${RUNTIME_OPTIONS} ${fpe}")
     if(PELE_ENABLE_MPI)
       if(PELE_ENABLE_CUDA)
         set(PELE_NP 2)
@@ -268,6 +269,27 @@ if(PELE_DIM GREATER 2)
   add_test_rv(hit-les HIT 70.53)
 endif()
 add_test_r(sod-1 Sod 610.43)
+# The 2-D NSCBC protocols: their inputs carry 2-D geometry, so they are
+# dim-gated like hit-les; the -3d pair below covers three dimensions.
+if(PELE_DIM EQUAL 2)
+  add_test_r(nscbc-acoustic NSCBC-Acoustic)
+  add_test_r(nscbc-acoustic-amr NSCBC-Acoustic)
+  add_test_r(nscbc-acoustic-eb NSCBC-Acoustic)
+  add_test_r(nscbc-covo NSCBC-COVO)
+  add_test_r(nscbc-pulse2d NSCBC-COVO)
+  # The acoustic tests and nscbc-pulse2d are still bitwise ambient at their
+  # faces after the ten steps (the flame cases are not, but run with the
+  # registers off); this one puts a signal on two faces and a corner, with
+  # the NDNR registers and the beta < 1 transverse terms (and pad) on.
+  add_test_r(nscbc-pulse2d-registers NSCBC-COVO)
+  add_test_r(nscbc-flameoutflow NSCBC-FlameOutflow)
+  add_test_r(nscbc-pmf NSCBC-PMF)
+  add_test_r(nscbc-flameoutflow-drm NSCBC-FlameOutflow-DRM)
+endif()
+if(PELE_DIM EQUAL 3)
+  add_test_r(nscbc-acoustic-3d NSCBC-Acoustic)
+  add_test_r(nscbc-acoustic-3d-radial NSCBC-Acoustic)
+endif()
 add_test_r(sod-2 Sod 562.62)
 add_test_rv(sod-3 Sod 70.84)
 add_test_rv(sod-4 Sod 1181.49)

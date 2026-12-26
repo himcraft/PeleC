@@ -32,12 +32,8 @@ using namespace MASA;
 #include "Tagging.H"
 #include "IndexDefines.H"
 
-#ifdef PELE_ENABLE_FPE_TRAP
 #if defined(__linux__)
 #include <cfenv>
-#elif defined(__APPLE__)
-#include <fenv.h>
-#endif
 #endif
 
 bool PeleC::signalStopJob = false;
@@ -59,8 +55,6 @@ int PeleC::FirstAdv = -1;
 int PeleC::FirstLin = -1;
 int PeleC::NumSootVars = 0;
 int PeleC::FirstSootVar = -1;
-
-#include "pelec_defaults.H"
 
 bool PeleC::do_diffuse = false;
 
@@ -121,29 +115,16 @@ bool PeleC::use_typical_vals_chem_usr = false;
 int PeleC::reset_typical_vals_int = 10;
 amrex::Vector<amrex::Real> PeleC::typical_values_chem_usr;
 
-static bool eb_initialized = false;
-
-bool
-ebInitialized()
-{
-  return eb_initialized;
-}
-
-void
-ebInitialized(bool eb_init_val)
-{
-  eb_initialized = eb_init_val;
-}
-
 int
 PeleC::getEBMaxLevel()
 {
   // Look into amr PP
   amrex::ParmParse ppa("amr");
-  int max_eb_level = -1;
+  int amr_max_level = -1;
+  ppa.query("max_level", amr_max_level);
 
   // Default to amr.max_level
-  ppa.query("max_level", max_eb_level);
+  int max_eb_level = amr_max_level;
 
   // Get the level in the restart file if present
   std::string restart_file;
@@ -161,6 +142,23 @@ PeleC::getEBMaxLevel()
   // Allow manual overwrite
   amrex::ParmParse ppeb("eb2");
   ppeb.query("max_level_generation", max_eb_level);
+
+  // The EB cannot be generated on a level that does not exist, e.g. when
+  // restarting with fewer levels than the checkpoint file was written with.
+  // Without a geometry the level makes no difference. With one, generating
+  // it on another level would change it under the checkpointed state.
+  if (max_eb_level > amr_max_level) {
+    std::string geom_type("all_regular");
+    ppeb.query("geom_type", geom_type);
+    if (geom_type != "all_regular") {
+      amrex::Abort(
+        "PeleC::getEBMaxLevel: the EB generation level (" +
+        std::to_string(max_eb_level) + ") is above amr.max_level (" +
+        std::to_string(amr_max_level) +
+        "). Raise amr.max_level or set eb2.max_level_generation.");
+    }
+    max_eb_level = amr_max_level;
+  }
 
   return max_eb_level;
 }
@@ -194,6 +192,31 @@ PeleC::read_params()
 #include "pelec_queries.H"
 
   pp.query("v", verbose);
+
+  // Removed parameters. nscbc_adv/nscbc_diff controlled the Fortran
+  // Ghost-Cell NSCBC deleted in 2d3a6f6; they have had no effect since.  An
+  // inputs file that switches them OFF asks for exactly what the code does,
+  // so it runs with a deprecation warning.  One that switches them ON
+  // believes it is configuring a characteristic boundary treatment, which
+  // it is not getting: abort rather than run silently wrong.
+  for (const char* removed : {"nscbc_adv", "nscbc_diff"}) {
+    if (pp.contains(removed)) {
+      bool on = false;
+      pp.query(removed, on);
+      const std::string msg =
+        "pelec." + std::string(removed) +
+        " has been removed: it has had no effect since the Fortran GC-NSCBC "
+        "was deleted. Remove it from your inputs file. The characteristic "
+        "treatment is now enabled with pelec.bc_nscbc = 1 and a static "
+        "bcnormal_nscbc member of the problem's ProblemSpecificFunctions "
+        "struct (prob.H); see Source/NSCBC.H and "
+        "Source/ProblemSpecificFunctions.H.";
+      if (on) {
+        amrex::Abort(msg);
+      }
+      amrex::Warning(msg + " (Ignored: it is set to 0.)");
+    }
+  }
 
   // Get boundary conditions
   amrex::Vector<std::string> lo_bc_char(AMREX_SPACEDIM);
@@ -325,6 +348,156 @@ PeleC::read_params()
     }
   }
 
+  // The boundary registers compose the characteristic fill's Target; with
+  // the treatment off there is nothing for them to act on.
+  if (!bc_nscbc && (bc_nscbc_nri || bc_nscbc_ndnr)) {
+    amrex::Abort(
+      "pelec.bc_nscbc_nri / pelec.bc_nscbc_ndnr require pelec.bc_nscbc = 1: "
+      "the boundary registers act through the characteristic fill.");
+  }
+  if (bc_nscbc) {
+    nscbc_init_diagnostics();
+    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+      std::string why;
+      if (!nscbc_params(dir).validate(why)) {
+        amrex::Abort("pelec.bc_nscbc_*: " + why);
+      }
+    }
+    // The reaction-source term evaluates the chemistry rate in the fill.
+    // Without reactions -- do_react = 0, or ReactorNull, which integrates
+    // nothing -- it would add a source the domain does not have, and
+    // GammaLaw has no rate at all (its RTY2WDOT aborts inside the kernel).
+    if (bc_nscbc_beta_s < 1.0) {
+      if (!nscbc_reacting()) {
+        amrex::Abort(
+          "pelec.bc_nscbc_beta_s < 1 requires pelec.do_react = 1 with a "
+          "chem_integrator other than ReactorNull: it adds the reaction "
+          "source to the boundary model.");
+      }
+      if (!pc_nscbc::eos_has_reaction_rate) {
+        amrex::Abort(
+          "pelec.bc_nscbc_beta_s < 1 is not available with the GammaLaw EOS, "
+          "which has no reaction rate.");
+      }
+    }
+    // NDNR acts through the outflow relaxation K (p - p_tgt); the far-field
+    // pin has no relaxation, and pinning to p_tgt + dp_ac instead would put
+    // the outgoing wave back into the incoming one.
+    if (bc_nscbc_ndnr && bc_nscbc_pin_farfield) {
+      amrex::Abort(
+        "pelec.bc_nscbc_ndnr = 1 is not available with "
+        "pelec.bc_nscbc_pin_farfield = 1: NDNR modifies the outflow "
+        "relaxation, which the far-field pin replaces.");
+    }
+    // The treatment only ever acts on ext_dir faces, i.e. Hard/UserBC.
+    bool any_ext_dir = false;
+    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+      for (const auto& b : {lo_bc[dir], hi_bc[dir]}) {
+        any_ext_dir = any_ext_dir || (b == PCPhysBCType::user_bc) ||
+                      (b == PCPhysBCType::inflow);
+      }
+    }
+    if (!any_ext_dir) {
+      amrex::Abort(
+        "pelec.bc_nscbc = 1 but no boundary is Hard or UserBC. The "
+        "characteristic treatment only acts on those faces.");
+    }
+    // Chemistry integrated in ghost cells would burn the state the boundary
+    // condition just wrote there -- a hot inflow target composition would
+    // ignite in the ghost region.
+    if (state_nghost > 0) {
+      amrex::Abort(
+        "pelec.bc_nscbc = 1 with pelec.state_nghost > 0: reactions are "
+        "integrated over grown tileboxes, which would advance chemistry in "
+        "the ghost cells written by the boundary condition.");
+    }
+    // EB needs no special setting: covered stencil cells are identified
+    // from the EB geometry (PeleC::nscbc_init_eb_mask), so the default body
+    // state is fine and so is a body state restored from a checkpoint.
+    //
+    // Rotating frame: PeleC stores UEDEN net of the centrifugal potential,
+    // rho e + rho |u|^2 / 2 - rho (omega r)^2 / 2, and the characteristic
+    // ghost is packed without it, so ctoprim would decode every ghost too hot
+    // and over-pressured by a margin growing with r^2.  Not supported in this
+    // limit.
+    if (do_rf) {
+      amrex::Abort(
+        "pelec.bc_nscbc = 1 is not supported with the rotating frame "
+        "(pelec.do_rf = 1): the characteristic ghost state does not carry "
+        "the centrifugal energy term.");
+    }
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+      amrex::Print()
+        << "\n  NSCBC: characteristic boundary treatment ENABLED (advective "
+           "ghost fill).\n";
+      if (bc_nscbc_beta >= 1.0) {
+        amrex::Print()
+          << "    1-D-normal LODI limit (beta = 1): no transverse terms.\n";
+      } else if (bc_nscbc_beta < 0.0) {
+        amrex::Print() << "    Transverse terms weighted by the outward-normal "
+                          "Mach number |u_n|/c (beta < 0).\n";
+      } else {
+        amrex::Print() << "    Transverse terms ON, beta = " << bc_nscbc_beta
+                       << " (1 = off, 0 = full).\n";
+      }
+      if (bc_nscbc_beta_s >= 1.0) {
+        amrex::Print()
+          << "    No reaction-source correction (beta_s = 1): place outflows "
+             "away from\n"
+          << "    flames, shear layers and composition fronts. See "
+             "Source/NSCBC.H.\n";
+      } else {
+        amrex::Print() << "    Reaction-source correction ON, beta_s = "
+                       << bc_nscbc_beta_s << " (1 = off)"
+                       << (bc_nscbc_pin_farfield ? "; not on pinned outflows.\n"
+                                                 : ".\n");
+      }
+      if (
+        bc_nscbc_extrap_temperature || bc_nscbc_extrap_material ||
+        bc_nscbc_backflow_material) {
+        amrex::Print() << "    outflow closures: extrap_temperature = "
+                       << bc_nscbc_extrap_temperature
+                       << ",  extrap_material = " << bc_nscbc_extrap_material
+                       << ",  backflow_material = "
+                       << bc_nscbc_backflow_material << "\n";
+      }
+      if (bc_nscbc_nri || bc_nscbc_ndnr) {
+        amrex::Print() << "    boundary registers (level 0): NRI = "
+                       << bc_nscbc_nri << ",  NDNR = " << bc_nscbc_ndnr << "\n";
+      }
+      if (bc_nscbc_pin_farfield) {
+        amrex::Print()
+          << "    incoming acoustic PINNED to the far field; on outflows "
+             "bc_nscbc_sigma,\n"
+          << "    bc_nscbc_beta and bc_nscbc_beta_s are ignored.\n"
+          << "    Anchors to p_target + rho*c*u and does not converge under "
+             "mesh refinement.\n";
+      } else {
+        amrex::Print() << "    sigma   = " << bc_nscbc_sigma;
+        if (bc_nscbc_sigma > 0.0) {
+          amrex::Print()
+            << "  ->  outflow pressure relaxes over " << 1.0 / bc_nscbc_sigma
+            << " acoustic transit times at low Mach\n"
+            << "               (tau_relax / tau_acoustic = 1 / (sigma (1 - "
+               "M^2)));\n"
+            << "               tau_relax must be much longer than an acoustic "
+               "transit and much shorter than the run.\n";
+        } else {
+          amrex::Print() << "  ->  perfectly non-reflecting; the mean pressure "
+                            "is NOT anchored and will drift.\n";
+        }
+      }
+      amrex::Print() << "    relax_u = " << bc_nscbc_relax_u
+                     << ",  relax_t = " << bc_nscbc_relax_t
+                     << ",  order = " << bc_nscbc_order << "\n";
+      amrex::Print() << "    L_ref   = (";
+      for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+        amrex::Print() << (dir > 0 ? ", " : "") << nscbc_params(dir).L_ref;
+      }
+      amrex::Print() << ")\n\n";
+    }
+  }
+
   if (amrex::DefaultGeometry().IsRZ() && (lo_bc[0] != PCPhysBCType::symmetry)) {
     amrex::Error(
       "PeleC::read_params: must set r=0 boundary condition to "
@@ -345,8 +518,7 @@ PeleC::read_params()
     amrex::Error("Invalid CFL factor; must be between zero and one.");
   }
   if (do_hydro && do_mol && (cfl > 0.3)) {
-    amrex::Print() << "WARNING -- CFL should be <= 0.3 when using MOL hydro."
-                   << std::endl;
+    amrex::Print() << "WARNING -- CFL should be <= 0.3 when using MOL hydro.\n";
   }
 
   if ((do_les || use_explicit_filter) && (AMREX_SPACEDIM != 3)) {
@@ -395,8 +567,7 @@ PeleC::read_params()
   // add it in trans_3d
   if (ppm_type == 0 && ppm_trace_sources) {
     amrex::Print()
-      << "WARNING: ppm_trace_sources = 1 not implemented for ppm_type = 0"
-      << std::endl;
+      << "WARNING: ppm_trace_sources = 1 not implemented for ppm_type = 0\n";
     ppm_trace_sources = false;
     pp.add("ppm_trace_sources", ppm_trace_sources);
   }
@@ -444,7 +615,6 @@ PeleC::PeleC()
     mms_src_evaluated(false)
 #endif
 {
-  nGrowF = 0;
 }
 
 PeleC::PeleC(
@@ -489,6 +659,7 @@ PeleC::PeleC(
     }
   }
 #endif
+  nGrowS += nscbc_border_pad();
   if (do_hydro || do_diffuse || do_spray_particles) {
     Sborder.define(grids, dmap, NVAR, nGrowS, amrex::MFInfo(), Factory());
   }
@@ -545,7 +716,6 @@ PeleC::PeleC(
   }
 
   // initialize filters and variables
-  nGrowF = 0;
   if (use_explicit_filter) {
     init_filters();
   }
@@ -667,7 +837,7 @@ PeleC::initData()
 #endif
 
   if (verbose != 0) {
-    amrex::Print() << "Initializing the data at level " << level << std::endl;
+    amrex::Print() << "Initializing the data at level " << level << '\n';
   }
 
   get_new_data(Reactions_Type).setVal(0.0);
@@ -708,8 +878,7 @@ PeleC::initData()
 #endif
 
   if (verbose != 0) {
-    amrex::Print() << "Done initializing level " << level << " data "
-                   << std::endl;
+    amrex::Print() << "Done initializing level " << level << " data \n";
   }
 }
 
@@ -932,7 +1101,7 @@ PeleC::estTimeStep(amrex::Real /*dt_old*/)
 
     if (verbose != 0) {
       amrex::Print() << "...estimated hydro-limited timestep at level " << level
-                     << ": " << estdt_hydro << std::endl;
+                     << ": " << estdt_hydro << '\n';
     }
 
     // Determine if this is more restrictive than the maximum timestep limiting
@@ -1113,6 +1282,14 @@ PeleC::post_timestep(int iteration)
   clipSootMoments(S_new, ng_pts);
 #endif
 
+  // Boundary-register update: once per coarse step, from the level-0 state
+  // once it is final (after the finer levels' reflux and average-down
+  // above), outside every fill path -- the registers the fills read during
+  // the NEXT step (Docs/NSCBC-boundary-registers-design.md).
+  if (level == 0) {
+    nscbc_update_registers(parent->dtLevel(0));
+  }
+
   problem_post_timestep();
 
   if (level == 0) {
@@ -1183,10 +1360,22 @@ PeleC::post_restart()
     init_filters();
   }
 
+  // A restart runs neither post_init nor post_regrid, so the warning about
+  // refined grids on a characteristic face (and the nesting check it runs
+  // first), and the periodic-seam check (a restart may switch bc_nscbc on
+  // or change beta or the grids), have to be issued from here.  Both need
+  // nGrowF, so they follow init_filters above; the seam check fills ghost
+  // cells through bcnormal_nscbc, so it waits for problem_post_restart.
+  nscbc_check_fine_faces();
+
   // initialize diagnostics
   init_diagnostics();
 
   problem_post_restart();
+
+  if (level == 0) {
+    nscbc_check_periodic_wrap();
+  }
 }
 
 void
@@ -1194,6 +1383,22 @@ PeleC::postCoarseTimeStep(amrex::Real cumtime)
 {
   BL_PROFILE("PeleC::postCoarseTimeStep()");
   AmrLevel::postCoarseTimeStep(cumtime);
+
+  // The NSCBC counters must not stay silent: a boundary counting millions
+  // of reversal fills must not look like one counting none.
+  // sum_integrated_quantities() reports them when it runs (pelec.v > 0, on
+  // the sum_interval / sum_per cadence); whatever that cadence, a report is
+  // also made here whenever 100 coarse steps have passed without one, and
+  // once more at the end of the run (from finalize).  The report prints
+  // only when something counted (or pelec.v > 1), so healthy runs stay
+  // quiet.
+  if (bc_nscbc) {
+    constexpr int nscbc_report_every = 100; // coarse steps
+    const int step = parent->levelSteps(0);
+    if (step - nscbc_last_report() >= nscbc_report_every) {
+      nscbc_report_diagnostics(step);
+    }
+  }
 }
 
 void
@@ -1213,12 +1418,23 @@ PeleC::post_regrid(int lbase, int /*new_finest*/)
   if ((do_react) && (use_typical_vals_chem)) {
     set_typical_values_chem();
   }
+
+  nscbc_check_fine_faces();
 }
 
 void
 PeleC::post_init(amrex::Real /*stop_time*/)
 {
   BL_PROFILE("PeleC::post_init()");
+
+  if (level == 0) {
+    // From level 0 also: the nesting check covers every level up to
+    // amr.max_level, including levels not yet built.
+    const int finest = parent->finestLevel();
+    for (int lev = 0; lev <= finest; ++lev) {
+      getLevel(lev).nscbc_check_fine_faces();
+    }
+  }
 
   amrex::Real dtlev = parent->dtLevel(level);
   amrex::Real cumtime = parent->cumTime();
@@ -1249,6 +1465,11 @@ PeleC::post_init(amrex::Real /*stop_time*/)
 
   // Allow the user to define their own post_init functions.
   problem_post_init();
+
+  // After problem_post_init, as post_restart runs it after
+  // problem_post_restart: the check fills ghosts through bcnormal_nscbc,
+  // which may read what the problem sets up there.
+  nscbc_check_periodic_wrap();
 
 #ifdef PELE_USE_SPRAY
   postInitParticles();
@@ -1302,21 +1523,19 @@ PeleC::okToContinue()
     test = 0;
 
     amrex::Print()
-      << " Signalling a stop of the run due to signalStopJob = true."
-      << std::endl;
+      << " Signalling a stop of the run due to signalStopJob = true.\n";
   } else if (parent->dtLevel(0) < dt_cutoff) {
     test = 0;
 
-    amrex::Print() << " Signalling a stop of the run because dt < dt_cutoff."
-                   << std::endl;
+    amrex::Print() << " Signalling a stop of the run because dt < dt_cutoff.\n";
   }
 
   if (
     get_new_data(State_Type).contains_nan() ||
     get_new_data(State_Type).contains_inf()) {
     test = 0;
-    amrex::Print() << " Signalling a stop because NaNs detected in the Solution"
-                   << std::endl;
+    amrex::Print()
+      << " Signalling a stop because NaNs detected in the Solution\n";
   }
 
   return test;
@@ -1415,7 +1634,7 @@ PeleC::reflux()
     amrex::ParallelDescriptor::ReduceRealMax(end, IOProc);
 
     amrex::Print() << "PeleC::reflux() at level " << level
-                   << " : time = " << end << std::endl;
+                   << " : time = " << end << '\n';
   }
 }
 
@@ -1896,9 +2115,13 @@ PeleC::derive(const std::string& name, amrex::Real time, int ngrow)
   // Can't use the AmrLevel derive for state variables with ghost cells:
   // That will fillpatch them individually, but we require the full state
   // for physBCs. Therefore, instead fillpatch the full state and then grab
-  // the component we need.
+  // the component we need. This only applies to State_Type: scomp is the
+  // component within the state type that owns the variable, so variables of
+  // the other types (e.g. heatRelease) are left to AmrLevel::derive.
   int index, scomp;
-  if (isStateVariable(name, index, scomp) && (ngrow > 0)) {
+  if (
+    isStateVariable(name, index, scomp) && (index == State_Type) &&
+    (ngrow > 0)) {
     amrex::MultiFab S_data(
       get_new_data(State_Type).boxArray(),
       get_new_data(State_Type).DistributionMap(), NVAR, ngrow, amrex::MFInfo(),
@@ -1942,8 +2165,7 @@ PeleC::init_reactor()
   reactor = pele::physics::reactions::ReactorBase::create(chem_integrator);
   if (do_react && (chem_integrator == "ReactorNull")) {
     amrex::Print() << "WARNING: turning on reactions while using ReactorNull. "
-                      "Make sure this is intended."
-                   << std::endl;
+                      "Make sure this is intended.\n";
   }
   reactor->init(1, 1);
 }
@@ -1974,18 +2196,40 @@ PeleC::init_les()
     LES_Coeffs.setVal(PrT, comp_PrT, 1, LES_Coeffs.nGrow());
   }
 
-  amrex::Print() << "WARNING: LES with Fuego assumes Cp is a weak function of T"
-                 << std::endl;
+  amrex::Print()
+    << "WARNING: LES with Fuego assumes Cp is a weak function of T\n";
 #if NUM_SPECIES > 2
   amrex::Abort("LES is not supported for multi-component systems");
 #elif NUM_SPECIES == 2
-  amrex::Print() << "WARNING: LES is not supported for multi-component systems"
-                 << std::endl;
+  amrex::Print()
+    << "WARNING: LES is not supported for multi-component systems\n";
 #endif
-  if (std::is_same_v<
-        pele::physics::PhysicsType::eos_type, pele::physics::eos::SRK>) {
+  if (
+    std::is_same_v<
+      pele::physics::PhysicsType::eos_type, pele::physics::eos::SRK>) {
     amrex::Abort("LES is not supported for non-ideal equations of state");
   }
+}
+
+int
+PeleC::eb_max_grow_cells(const amrex::Amr& amr)
+{
+  // One layer beyond numGrow() at least, as before; then the widest filter
+  // ghost width over the levels, sized exactly as init_filters sizes it; and
+  // the dynamic Smagorinsky model's fill, which allocates on the same
+  // factory.
+  int ngf = 1;
+  if (use_explicit_filter) {
+    for (int lev = 0; lev <= amr.maxLevel(); ++lev) {
+      const int fgr =
+        (lev > 0) ? static_cast<int>(
+                      les_filter_fgr * std::pow(amr.refRatio(lev - 1)[0], lev))
+                  : les_filter_fgr;
+      ngf = amrex::max(ngf, Filter(les_filter_type, fgr).get_filter_ngrow());
+    }
+  }
+  return amrex::max<int>(numGrow() + ngf, les_dynamic_fill_width()) +
+         nscbc_border_pad();
 }
 
 void
@@ -2167,35 +2411,24 @@ PeleC::init_mms()
 {
   if (!mms_initialized) {
     if (verbose && amrex::ParallelDescriptor::IOProcessor()) {
-      amrex::Print() << "Initializing MMS" << std::endl;
+      amrex::Print() << "Initializing MMS\n";
     }
-// Shut of FPE for MASA initialization because it has FPEs
-#ifdef PELE_ENABLE_FPE_TRAP
+// MASA's initialization raises FP exceptions: no traps during it. Traps are
+// on only on Linux (PelePhysics' pele_fpe_options), and with none on this
+// changes nothing.
 #if defined(__linux__)
-    unsigned int prev_fpe_excepts = fegetexcept();
+    const int prev_fpe_excepts = fegetexcept();
     fedisableexcept(prev_fpe_excepts);
-#elif defined(__APPLE__)
-    static fenv_t prev_fpe_excepts;
-    fegetenv(&prev_fpe_excepts);
-    static fenv_t new_fpe_excepts;
-    new_fpe_excepts.__control |= FE_ALL_EXCEPT;
-    new_fpe_excepts.__mxcsr |= FE_ALL_EXCEPT << 7;
-    fesetenv(&new_fpe_excepts);
-#endif
 #endif
     masa_init("mms", masa_solution_name.c_str());
     masa_set_param("Cs", PeleC::Cs);
     masa_set_param("CI", PeleC::CI);
     masa_set_param("PrT", PeleC::PrT);
     mms_initialized = true;
-#ifdef PELE_ENABLE_FPE_TRAP
 #if defined(__linux__)
     if (prev_fpe_excepts != 0) {
       feenableexcept(prev_fpe_excepts);
     }
-#elif defined(__APPLE__)
-    fesetenv(&prev_fpe_excepts);
-#endif
 #endif
   }
 }
@@ -2262,7 +2495,7 @@ PeleC::reset_internal_energy(amrex::MultiFab& S_new, int ng)
     amrex::ParallelDescriptor::ReduceRealSum(sum);
     if (amrex::ParallelDescriptor::IOProcessor() && std::abs(sum - sum0) > 0) {
       amrex::Print() << "(rho E) added from reset terms                 : "
-                     << sum - sum0 << " out of " << sum0 << std::endl;
+                     << sum - sum0 << " out of " << sum0 << '\n';
     }
   }
 #endif

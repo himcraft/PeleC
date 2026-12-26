@@ -199,8 +199,9 @@ flatten(
   const amrex::IntVect ivp2(iv + 2 * dvec);
   const amrex::IntVect ivp3(iv + 3 * dvec);
 
-  if ((!q.contains(ivp3[0], ivp3[1], AMREX_D_PICK(0, 0, ivp3[2])) ||
-       !q.contains(ivm3[0], ivm3[1], AMREX_D_PICK(0, 0, ivm3[2])))) {
+  if (
+    (!q.contains(ivp3[0], ivp3[1], AMREX_D_PICK(0, 0, ivp3[2])) ||
+     !q.contains(ivm3[0], ivm3[1], AMREX_D_PICK(0, 0, ivm3[2])))) {
     return 1.0;
   }
   const int n = QPRES;
@@ -1117,13 +1118,9 @@ pc_artif_visc(
 
   for (int n = 0; n < NVAR; n++) {
     if (n != UTEMP) {
-#if (AMREX_SPACEDIM == 2)
-      bool is_tang_vel = (dir == 0 && n == UMY) || (dir == 1 && n == UMX);
-#elif (AMREX_SPACEDIM == 3)
-      bool is_tang_vel = (dir == 0 && (n == UMY || n == UMZ)) ||
-                         (dir == 1 && (n == UMX || n == UMZ)) ||
-                         (dir == 2 && (n == UMX || n == UMY));
-#endif
+      // Momentum components in the active dimensions, other than the normal
+      const bool is_tang_vel =
+        (n >= UMX) && (n < UMX + AMREX_SPACEDIM) && (n != UMX + dir);
       if (!(at_bndry && is_tang_vel)) {
         flx(iv, n) += dx * div * (u(iv, n) - u(ivm, n));
       }

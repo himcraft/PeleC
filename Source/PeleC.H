@@ -18,6 +18,7 @@
 #include "PeleCUtilities.H"
 #include "Tagging.H"
 #include "IndexDefines.H"
+#include "NSCBC.H"
 #include "prob_parm.H"
 #include "PelePhysics.H"
 #include "ReactorBase.H"
@@ -92,6 +93,99 @@ public:
     amrex::Real time);
 
   ~PeleC() override;
+
+  PeleC(const PeleC&) = delete;
+  PeleC& operator=(const PeleC&) = delete;
+  PeleC(PeleC&&) = delete;
+  PeleC& operator=(PeleC&&) = delete;
+
+  // NSCBC accessors.  pc_bcfill_hyp is a free function and the runtime
+  // parameters are protected statics, so these exist to let the boundary
+  // filler capture its parameters HOST-side into a POD functor member.  A
+  // device kernel must never read a class static or ParmParse directly.
+  static bool nscbc_active() { return bc_nscbc; }
+  // The domain integrates a reaction rate: do_react with a real integrator
+  // (ReactorNull integrates nothing).  Gates the reaction-source term.
+  static bool nscbc_reacting()
+  {
+    return do_react && (chem_integrator != "ReactorNull");
+  }
+  // Extra ghost layers Sborder carries, and the advance fills, beyond what
+  // the solver reads.  With transverse terms the characteristic fill
+  // differences each ghost against its tangential neighbours, and in a
+  // FAB's outermost ghost row (also the outer row of AMReX's periodic
+  // corner strip) one neighbour lies outside the FAB: that row is one-sided
+  // where the neighbouring box, or the periodic image, fills the same cells
+  // centred.  One padded layer keeps that row out of every flux (CTU
+  // flattening reads numGrow() deep; the LES models pad their own fills the
+  // same way), so all boxes and both sides of a seam compute the same face
+  // fluxes.  The wider fill needs a larger blocking factor on levels >= 2
+  // (nscbc_check_nesting) and one more EB grow cell (main.cpp).
+  static int nscbc_border_pad()
+  {
+    return (bc_nscbc && (bc_nscbc_beta < 1.0)) ? 1 : 0;
+  }
+  // EB grow cells the widest state fill needs on every level up to
+  // amr.max_level: Sborder's numGrow() plus the widest explicit-filter ghost
+  // width nGrowF (which init_filters scales with the level's refinement), or
+  // the dynamic Smagorinsky model's fill if wider, plus the NSCBC pad.
+  static int eb_max_grow_cells(const amrex::Amr& amr);
+  // Unpadded ghost width of the dynamic Smagorinsky model's state fill
+  // (nGrowD + nGrowC + nGrowT + 1, LES.cpp), or 0 when that model is off.
+  static int les_dynamic_fill_width();
+  static int nscbc_register_mode()
+  {
+    return (bc_nscbc_nri ? 1 : 0) | (bc_nscbc_ndnr ? 2 : 0);
+  }
+  // Faces that hold boundary registers, bit 2*dir + side (0 = lo): the
+  // Inflow/UserBC faces, the only ones the update writes and the fill reads.
+  static int nscbc_register_faces();
+  static pc_nscbc::Params nscbc_params(int idir);
+  // Report and reset the NSCBC fallback counters.  A silent fallback is a bug
+  // that will not be found; this is how it surfaces.  `step` is the coarse
+  // step of the report (-1 for the end-of-run report from finalize).
+  static void nscbc_report_diagnostics(int step);
+  // Coarse step of the last report.
+  static int nscbc_last_report();
+  // True when the characteristic fill needs an EB covered-cell mask.
+  static bool nscbc_needs_eb_mask();
+  // Build, once for this level and collectively, the EB covered-cell mask
+  // of the boundary band the characteristic stencil reads.  Called from
+  // init_eb (level construction and restart).
+  void nscbc_init_eb_mask();
+  // Ghost depth of this level's advance FillPatch.
+  int nscbc_fill_depth() const;
+  // Create the counters, once and host-side, from read_params: the fill runs
+  // inside an OpenMP-parallel MFIter loop and must not allocate on first use.
+  static void nscbc_init_diagnostics();
+
+  // Boundary registers (Docs/NSCBC-boundary-registers-design.md): the
+  // once-per-advance update, and checkpoint/restart of the register array.
+  void nscbc_update_registers(amrex::Real dt);
+  static void nscbc_registers_checkpoint(const std::string& dir);
+  void nscbc_registers_restart(const std::string& dir);
+
+  // Warn when THIS refined level's grids touch a domain face that the
+  // characteristic treatment can reach (Hard/UserBC): the extrapolation
+  // stencil is level-local, so a fine patch on such a face makes the
+  // boundary condition level-dependent.  Called from post_regrid,
+  // post_init and post_restart; no-op on level 0 or when bc_nscbc is off.
+  // Also runs nscbc_check_nesting first (which acts on level 0 only).
+  void nscbc_check_fine_faces() const;
+  // Abort when the NSCBC pad makes the widest advance or LES fill too wide
+  // for the blocking factor of any level 2..amr.max_level (FillPatch proper
+  // nesting).  Runs from level 0 only, so it covers levels not yet built.
+  void nscbc_check_nesting() const;
+
+  // Report the characteristic fill's periodicity: the worst mismatch between
+  // a corner ghost cell and its image one period away along a periodic
+  // tangential direction (expected 0: the transverse stencil does not cross
+  // the seam; see BCfill.cpp; a nonzero value is flagged).  Aborts on a
+  // non-finite ghost pair (outside EB-covered cells: a broken fill).
+  // Runs once, from post_init or (after problem_post_restart) post_restart,
+  // and only with transverse terms on (bc_nscbc_beta < 1) and a
+  // characteristic face that has a periodic tangential direction.
+  void nscbc_check_periodic_wrap();
 
   // Restart from a checkpoint file.
   void restart(
@@ -647,7 +741,7 @@ public:
 
   void InitialRedistribution(
     const amrex::Real time,
-    const amrex::Vector<amrex::BCRec> bcs,
+    const amrex::Vector<amrex::BCRec>& bcs,
     amrex::MultiFab& S_new);
 
   void avgDown();
@@ -784,7 +878,7 @@ protected:
   static int les_filter_type;
   static int les_filter_fgr;
   Filter les_filter;
-  int nGrowF;
+  int nGrowF = 0;
   static int les_test_filter_type;
   static int les_test_filter_fgr;
   amrex::MultiFab LES_Coeffs;
@@ -882,23 +976,11 @@ PeleC::numGrow()
 {
   int ng = 4;
   if (eb_in_domain) {
-    // IF MOL     + FRD then 5
-    // IF Godunov + FRD then 6
-    // IF MOL     + SRD then 6
-    // IF Godunov + SRD then 7
-    if (do_mol) {
-      if (redistribution_type == "FluxRedist") {
-        ng += 1;
-      } else if (redistribution_type == "StateRedist") {
-        ng += 2;
-      }
-    } else {
-      if (redistribution_type == "FluxRedist") {
-        ng += 2;
-      } else if (redistribution_type == "StateRedist") {
-        ng += 3;
-      }
-    }
+    // EB needs 1 more ghost cell with MOL and 2 more with Godunov, and
+    // StateRedist one more again. The other types (FluxRedist, NoRedist) use
+    // the same stencils.
+    const bool is_srd = redistribution_type == "StateRedist";
+    ng += (do_mol ? 1 : 2) + (is_srd ? 1 : 0);
   }
   return ng;
 }

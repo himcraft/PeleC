@@ -65,11 +65,7 @@ PeleC::defineParticles()
   if (SPRAY_FUEL_NUM > NUM_SPECIES) {
     amrex::Abort("Cannot have more spray fuel species than fluid species");
   }
-  amrex::GpuArray<amrex::Real, AMREX_SPACEDIM> ext_force = {0.0};
-  for (int i = 0; i < static_cast<int>(external_forcing.size()); i++) {
-    ext_force[i] = external_forcing[i];
-  }
-  SprayParticleContainer::spraySetup(ext_force.data());
+  SprayParticleContainer::spraySetup(external_forcing.data());
   SprayComps scomps;
   scomps.rhoIndx = PeleC::Density;
   scomps.momIndx = PeleC::Xmom;
@@ -414,15 +410,11 @@ PeleC::particle_redistribute(int lbase, bool init_part)
       // because if we called redistribute during a subcycle, there may be
       // particles not in the proper position on coarser levels.
       if (particle_verbose >= 2 && amrex::ParallelDescriptor::IOProcessor()) {
-        amrex::Print() << "Calling redistribute because grid has changed "
-                       << '\n';
+        amrex::Print() << "Calling redistribute because grid has changed \n";
       }
-      if (flev == 0) {
-        // Do a local redistribute
-        SprayPC->Redistribute(lbase, SprayPC->finestLevel(), 0, 1);
-      } else {
-        SprayPC->Redistribute(lbase, SprayPC->finestLevel(), 0);
-      }
+      // Global redistribute over all particle levels, including any level the
+      // regrid has just removed
+      SprayPC->Redistribute(lbase);
 
       // Use the new BoxArray and DistMap to define ba and dm for next time.
       for (int i = 0; i <= flev; i++) {
@@ -432,7 +424,7 @@ PeleC::particle_redistribute(int lbase, bool init_part)
     } else {
       if (particle_verbose >= 2 && amrex::ParallelDescriptor::IOProcessor()) {
         amrex::Print()
-          << "NOT calling redistribute because grid has NOT changed " << '\n';
+          << "NOT calling redistribute because grid has NOT changed \n";
       }
     }
   }

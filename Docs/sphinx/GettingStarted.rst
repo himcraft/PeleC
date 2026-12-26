@@ -23,7 +23,7 @@ Within each case directory in Exec, are the source files that specify the setup 
 The user has to build each case by compiling source files using a GNUMakefile which also compiles and links together AMReX and PeleC sources.
 The source files contained in the case directory are treated preferentially and can override PeleC/AMReX source files. A few key files that need to be supplied for (most) cases are:
 
-* **inputs,inp** -- a text file containing parameters that are ready by the ParmParse capability in AMReX. These include things like number of time steps, grid size, output file frequency, which physics to include, etc. A list of available data in the Pele group can be found in PeleC/Source/param_includes/pelec_params.H.
+* **inputs,inp** -- a text file containing parameters that are ready by the ParmParse capability in AMReX. These include things like number of time steps, grid size, output file frequency, which physics to include, etc. The available PeleC parameters, with their defaults, are in ``Source/Params/param_includes/pelec_params.H`` (generated from ``Source/Params/_cpp_parameters``, which describes each).
 
 * **prob.cpp** -- Routines called at:
 
@@ -46,6 +46,7 @@ The source files contained in the case directory are treated preferentially and 
     * ``set_isothermal_wall_temp``: Set a spacially varying temperature for domain boundary walls (if relevant and desired)
     * ``problem_modify_ext_sources``: Add custom source terms
     * ``problem_modify_transport_coeffs``: Modify the transport coefficients (viscosity, thermal conductivity, diffusivity)
+    * ``bcnormal_nscbc``: Return the target state for characteristic (NSCBC) inflow and outflow boundaries, used when ``pelec.bc_nscbc = 1`` (see :ref:`NSCBC`)
 
 * **prob_parm.H** -- Used to define problem specific parameters and their values.
 

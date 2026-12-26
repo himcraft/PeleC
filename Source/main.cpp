@@ -95,7 +95,7 @@ main(int argc, char* argv[])
   pp.query("pause_for_debug", pause_for_debug);
   if (pause_for_debug) {
     if (amrex::ParallelDescriptor::IOProcessor()) {
-      amrex::Print() << "Enter any string to continue" << std::endl;
+      amrex::Print() << "Enter any string to continue\n";
       std::string text;
       std::cin >> text;
     }
@@ -129,7 +129,7 @@ main(int argc, char* argv[])
                    << ":" << std::setw(2) << time_now.tm_sec << " UTC on "
                    << time_now.tm_year + 1900 << "-" << std::setw(2)
                    << time_now.tm_mon + 1 << "-" << std::setw(2)
-                   << time_now.tm_mday << "." << std::endl;
+                   << time_now.tm_mday << ".\n";
   }
 
   bool raise_failure = false;
@@ -139,8 +139,10 @@ main(int argc, char* argv[])
       std::make_unique<PeleCAmr>(getLevelBld());
     amrex::AmrLevel::SetEBSupportLevel(
       amrex::EBSupport::full); // need both area and volume fractions
-    amrex::AmrLevel::SetEBMaxGrowCells(
-      PeleC::numGrow() + 1, PeleC::numGrow() + 1, PeleC::numGrow() + 1);
+    // Sborder is numGrow() + nGrowF (explicit LES filter) + the NSCBC pad
+    // (bc_nscbc with beta < 1) wide; the EB flags must cover all of it.
+    const int eb_max_grow = PeleC::eb_max_grow_cells(*amrptr);
+    amrex::AmrLevel::SetEBMaxGrowCells(eb_max_grow, eb_max_grow, eb_max_grow);
 
     initialize_EB2(
       amrptr->Geom(PeleC::getEBMaxLevel()), PeleC::getEBMaxLevel(),
@@ -199,7 +201,7 @@ main(int argc, char* argv[])
                      << time_now.tm_min << ":" << std::setw(2)
                      << time_now.tm_sec << " UTC on " << time_now.tm_year + 1900
                      << "-" << std::setw(2) << time_now.tm_mon + 1 << "-"
-                     << std::setw(2) << time_now.tm_mday << "." << std::endl;
+                     << std::setw(2) << time_now.tm_mday << ".\n";
     }
 
     raise_failure = (amrptr->okToContinue() == 0);
@@ -216,8 +218,8 @@ main(int argc, char* argv[])
   amrex::ParallelDescriptor::ReduceRealMax(runtime_timestep, IOProc);
 
   if (amrex::ParallelDescriptor::IOProcessor()) {
-    amrex::Print() << "Run time = " << runtime_total << std::endl;
-    amrex::Print() << "Run time w/o init = " << runtime_timestep << std::endl;
+    amrex::Print() << "Run time = " << runtime_total << '\n';
+    amrex::Print() << "Run time w/o init = " << runtime_timestep << '\n';
   }
 
   if (auto* arena = dynamic_cast<amrex::CArena*>(amrex::The_Arena())) {
@@ -232,7 +234,7 @@ main(int argc, char* argv[])
       buf, 256, "CPU(%d): Heap Space (bytes) used by Coalescing FAB Arena: %zu",
       amrex::ParallelDescriptor::MyProc(), arena->heap_space_used());
 
-    amrex::Print() << buf << std::endl;
+    amrex::Print() << buf << '\n';
   }
 
   BL_PROFILE_VAR_STOP(pmain);

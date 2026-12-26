@@ -8,70 +8,107 @@ on:
     branches: [development]
 
 concurrency:
-  group: ${{github.ref}}-${{github.head_ref}}-ci
-  cancel-in-progress: true
+  # Only PR runs cancel an older run: on development a cancelled run would
+  # not save its caches, so runs queue, one at a time
+  # (GitHub keeps only the newest pending one).
+  # github.ref is refs/pull/<n>/merge for a PR: one group per PR.
+  group: ${{github.workflow}}-${{github.ref}}
+  cancel-in-progress: ${{github.event_name == 'pull_request'}}
+
+# Run steps with bash -eo pipefail, so `build | tee log` fails with the build.
+defaults:
+  run:
+    shell: bash
+
+# Caching: PelePhysics' setup-ccache and save-ccache actions, as in
+# PelePhysics' own CI. Only development saves the ccaches (keep-caches.yml
+# keeps them from being evicted); PRs restore development's. A PR's own runs
+# would each store a full copy (~1.6 GB per PR) and push development's out of
+# the 10 GB limit. setup-ccache also pins SUNDIALS' configure time, which
+# would otherwise change every file's cache keys on every run.
+
+env:
+  # PelePhysics' warning count, shared with PelePhysics' and PeleLMeX's CI: the
+  # compiler diagnostics in a log, outside the submodules and ThirdParty.
+  COUNT_WARNINGS: ${{github.workspace}}/Submodules/PelePhysics/.github/scripts/count_warnings.sh
+  # PelePhysics' make wrapper: copies make's output to BUILD_LOG, with
+  # repository-relative paths for the sources a case names without a
+  # directory, so that the count and the annotations see the right file.
+  LOGGED_MAKE: ${{github.workspace}}/Submodules/PelePhysics/.github/scripts/logged_make.sh
 
 jobs:
+  # Whether this run changes anything but docs: PelePhysics' Detect-Changes,
+  # with its shared list of docs files, as in PelePhysics' own CI. The ref
+  # is the PelePhysics submodule's commit.
+  # Docs-only changes skip the builds: every job but codespell needs
+  # Formatting.
+  Detect-Changes:
+    # A called workflow can only narrow the caller's token permissions, so
+    # grant here what its filter job needs.
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: Pele-Suite/PelePhysics/.github/workflows/detect-changes.yml@a190398a3a1c65738a7e28e62849be462e700e40
+
   Formatting:
-    runs-on: ubuntu-24.04
+    needs: Detect-Changes
+    if: needs['Detect-Changes'].outputs['has-source-changes'] == 'true'
+    runs-on: ubuntu-latest
     steps:
     - name: Clone
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
+    # PelePhysics only (not its submodules), for check-format
+    - name: PelePhysics
+      run: git submodule update --init --depth 1 Submodules/PelePhysics
+    # Copies, not links (clones without submodules, Windows): keep them equal
+    - name: Same .clang-format and .clang-tidy as PelePhysics
+      run: |
+        cmp .clang-format Submodules/PelePhysics/.clang-format
+        cmp .clang-tidy Submodules/PelePhysics/.clang-tidy
     - name: Check formatting
-      uses: DoozyX/clang-format-lint-action@v0.20
+      uses: ./Submodules/PelePhysics/.github/actions/check-format
       with:
-        source: './Source ./Exec'
-        exclude: '.'
-        extensions: 'H,h,cpp'
-        clangFormatVersion: 20
+        dirs: Source Exec
   CPU-GNUmake:
     needs: Formatting
     runs-on: ubuntu-24.04
+    env:
+      CACHE_KEY: ccache-${{github.workflow}}-${{github.job}}
+      # LOGGED_MAKE's log, relative: each build's report reads the one in
+      # its working directory.
+      BUILD_LOG: build-output.txt
     steps:
       - name: Clone
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: 'recursive'
       - name: Setup
+        run: echo "NPROCS=$(nproc)" >> $GITHUB_ENV
+      # Installs ccache (on macOS it comes from brew, in Dependencies) and
+      # restores development's cache. Defined once here and reused
+      # (*setup_ccache) by the other build jobs, which each set CACHE_KEY.
+      - &setup_ccache
+        name: Set Up Ccache
+        uses: ./Submodules/PelePhysics/.github/actions/setup-ccache
+        with:
+          key: ${{env.CACHE_KEY}}
+      - name: TPL
         working-directory: ./Exec/RegTests/PMF
         run: |
-          echo "NPROCS=$(nproc)" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESSLEVEL=10" >> $GITHUB_ENV
-          echo "CCACHE_LOGFILE=${{github.workspace}}/ccache.log.txt" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=500M" >> $GITHUB_ENV
           make COMP=gnu USE_MPI=FALSE DEBUG=TRUE TPL
           make COMP=gnu USE_MPI=FALSE DEBUG=FALSE TPL
           make COMP=llvm USE_MPI=FALSE DEBUG=TRUE PRECISION=FLOAT TPL
-      - name: Install Ccache
-        run: |
-          wget https://github.com/ccache/ccache/releases/download/v4.8/ccache-4.8-linux-x86_64.tar.xz
-          tar xvf ccache-4.8-linux-x86_64.tar.xz
-          sudo cp -f ccache-4.8-linux-x86_64/ccache /usr/local/bin/
-      - name: Set Up Ccache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{github.workflow}}-${{github.job}}-git-${{github.sha}}
-          restore-keys: |
-               ccache-${{github.workflow}}-${{github.job}}-git-
       - name: Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
       - name: PMF debug make
         working-directory: ./Exec/RegTests/PMF
         run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          set -eu -o pipefail
           ccache -z
-          make -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE USE_LCT_TRANSPORT=TRUE 2>&1 | tee -a build-output.txt
-      - name: PMF ccache report
-        working-directory: ./Exec/RegTests/PMF
-        run: |
+          ${LOGGED_MAKE} -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE USE_LCT_TRANSPORT=TRUE
           ccache -s
-          du -hs ~/.cache/ccache
       - name: PMF debug test
         working-directory: ./Exec/RegTests/PMF
         run: ./PeleC3d.gnu.DEBUG.ex pmf-lidryer-arkode.inp max_step=2 amr.plot_files_output=0 amr.checkpoint_files_output=0
@@ -80,177 +117,84 @@ jobs:
         run: ./PeleC3d.gnu.DEBUG.ex pmf-lidryer-multicomp.inp max_step=2 amr.plot_files_output=0 amr.checkpoint_files_output=0
       - name: PMF debug report
         working-directory: ./Exec/RegTests/PMF
-        run: |
-          egrep "Warning:|Error:|warning:|error:" build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials|GNUmakefile|ThirdParty" \
-            | egrep -v "ld: warning:" | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > warnings.txt
-          cat warnings.txt
-          export return=$(tail -n 1 warnings.txt | awk '{print $2}')
-          exit ${return}
+        run: ${COUNT_WARNINGS} build-output.txt
       - name: EB debug build
         working-directory: ./Exec/RegTests/EB-C10
         run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          set -eu -o pipefail
           ccache -z
-          make -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE 2>&1 | tee -a build-output.txt
-      - name: EB debug ccache report
-        working-directory: ./Exec/RegTests/EB-C10
-        run: |
+          ${LOGGED_MAKE} -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE
           ccache -s
-          du -hs ~/.cache/ccache
       - name: EB debug test
         working-directory: ./Exec/RegTests/EB-C10
         run: ./PeleC3d.gnu.DEBUG.ex eb-c10.inp max_step=2 amr.plot_files_output=0 amr.checkpoint_files_output=0
       - name: EB debug report
         working-directory: ./Exec/RegTests/EB-C10
-        run: |
-          egrep "Warning:|Error:|warning:|error:" build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials|GNUmakefile|ThirdParty" \
-            | egrep -v "ld: warning:" | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > warnings.txt
-          cat warnings.txt
-          export return=$(tail -n 1 warnings.txt | awk '{print $2}')
-          exit ${return}
+        run: ${COUNT_WARNINGS} build-output.txt
       - name: EB OMP debug build
         working-directory: ./Exec/RegTests/EB-C10
         run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          set -eu -o pipefail
           ccache -z
-          make -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE USE_OMP=TRUE 2>&1 | tee -a build-output.txt
-      - name: EB OMP debug ccache report
-        working-directory: ./Exec/RegTests/EB-C10
-        run: |
+          ${LOGGED_MAKE} -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE USE_OMP=TRUE
           ccache -s
-          du -hs ~/.cache/ccache
       - name: EB OMP debug test
         working-directory: ./Exec/RegTests/EB-C10
         run: ./PeleC3d.gnu.DEBUG.OMP.ex eb-c10.inp max_step=2 amr.plot_files_output=0 amr.checkpoint_files_output=0
       - name: EB OMP debug report
         working-directory: ./Exec/RegTests/EB-C10
-        run: |
-          egrep "Warning:|Error:|warning:|error:" build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials|GNUmakefile|ThirdParty" \
-            | egrep -v "ld: warning:" | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > warnings.txt
-          cat warnings.txt
-          export return=$(tail -n 1 warnings.txt | awk '{print $2}')
-          exit ${return}
+        run: ${COUNT_WARNINGS} build-output.txt
       - name: TG debug single precision build
         working-directory: ./Exec/RegTests/TG
         run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          set -eu -o pipefail
           ccache -z
-          make -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=llvm USE_MPI=FALSE DEBUG=TRUE PRECISION=FLOAT 2>&1 | tee -a build-output.txt
-      - name: TG debug single precision ccache report
-        working-directory: ./Exec/RegTests/TG
-        run: |
+          ${LOGGED_MAKE} -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=llvm USE_MPI=FALSE DEBUG=TRUE PRECISION=FLOAT
           ccache -s
-          du -hs ~/.cache/ccache
       - name: TG debug single precision test
         working-directory: ./Exec/RegTests/TG
         run: ./PeleC3d.llvm.FLOAT.DEBUG.ex tg-2.inp max_step=2 amr.plot_files_output=0 amr.checkpoint_files_output=0
       - name: TG debug single precision report
         working-directory: ./Exec/RegTests/TG
-        run: |
-          egrep "Warning:|Error:|warning:|error:" build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials|GNUmakefile|ThirdParty" \
-            | egrep -v "ld: warning:" | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > warnings.txt
-          cat warnings.txt
-          export return=$(tail -n 1 warnings.txt | awk '{print $2}')
-          exit ${return}
+        run: ${COUNT_WARNINGS} build-output.txt
       - name: Soot debug build
         working-directory: ./Exec/RegTests/Soot-Flame
         run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          set -eu -o pipefail
           ccache -z
-          make -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE 2>&1 | tee -a build-output.txt
-      - name: Soot debug ccache report
-        working-directory: ./Exec/RegTests/Soot-Flame
-        run: |
+          ${LOGGED_MAKE} -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE
           ccache -s
-          du -hs ~/.cache/ccache
       - name: Soot debug report
         working-directory: ./Exec/RegTests/Soot-Flame
-        run: |
-          egrep "Warning:|Error:|warning:|error:" build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials|GNUmakefile|ThirdParty" \
-            | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > warnings.txt
-          cat warnings.txt
-          export return=$(tail -n 1 warnings.txt | awk '{print $2}')
-          exit ${return}
+        run: ${COUNT_WARNINGS} build-output.txt
       - name: Spray debug build
         working-directory: ./Exec/RegTests/Spray-Conv
         run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          set -eu -o pipefail
           ccache -z
-          make -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE 2>&1 | tee -a build-output.txt
-      - name: Spray debug ccache report
-        working-directory: ./Exec/RegTests/Soot-Flame
-        run: |
+          ${LOGGED_MAKE} -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE DEBUG=TRUE
           ccache -s
-          du -hs ~/.cache/ccache
       - name: Spray debug report
         working-directory: ./Exec/RegTests/Spray-Conv
-        run: |
-          egrep "Warning:|Error:|warning:|error:" build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials|GNUmakefile|ThirdParty" \
-            | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > warnings.txt
-          cat warnings.txt
-          export return=$(tail -n 1 warnings.txt | awk '{print $2}')
-          exit ${return}
+        run: ${COUNT_WARNINGS} build-output.txt
 
       - name: TurbInflowGenerator build
         working-directory: ./Submodules/PelePhysics/Support/TurbInflowGenerator
         run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          set -eu -o pipefail
           ccache -z
-          make -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE 2>&1 | tee -a build-output.txt
-      - name: TurbInflowGenerator ccache report
-        working-directory: ./Submodules/PelePhysics/Support/TurbInflowGenerator
-        run: |
+          ${LOGGED_MAKE} -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE
           ccache -s
-          du -hs ~/.cache/ccache
       - name: TurbInflowGenerator set up
+        # Only the TurbInflow run below uses its output.
         working-directory: ./Submodules/PelePhysics/Support/TurbInflowGenerator
         run: |
-          python3 -m pip install --user scipy
-          python3 -m pip install --user matplotlib
-          python3 -m pip install --user numpy
-          python gen_hit_ic.py -k0 4 -N 128 -Nk 128
-          mv hit_ic_4_128.dat ../../../../Exec/RegTests/EB-ConvergingNozzle
-          mv PeleTurb3d.gnu.ex ../../../../Exec/RegTests/EB-ConvergingNozzle
+          python3 -m pip install --user scipy matplotlib numpy
+          python3 gen_hit_ic.py -k0 4 -N 128 -Nk 128
+          mv hit_ic_4_128.dat PeleTurb3d.gnu.ex ${{github.workspace}}/Exec/RegTests/EB-ConvergingNozzle
       - name: TurbInflowGenerator report
         working-directory: ./Submodules/PelePhysics/Support/TurbInflowGenerator
-        run: |
-          egrep "Warning:|Error:|warning:|error:" build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials|GNUmakefile|ThirdParty" \
-            | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > warnings.txt
-          cat warnings.txt
-          export return=$(tail -n 1 warnings.txt | awk '{print $2}')
-          exit ${return}
+        run: ${COUNT_WARNINGS} build-output.txt
       - name: EB-ConvergingNozzle TurbInflow build
         working-directory: ./Exec/RegTests/EB-ConvergingNozzle
-        run : |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          set -eu -o pipefail
-          ccache -z
-          make -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE 2>&1 | tee -a build-output.txt
-      - name: EB-ConvergingNozzle TurbInflow  ccache report
-        working-directory: ./Exec/RegTests/EB-ConvergingNozzle
         run: |
+          ccache -z
+          ${LOGGED_MAKE} -j ${{env.NPROCS}} KEEP_BUILDINFO_CPP=TRUE USE_CCACHE=TRUE COMP=gnu USE_MPI=FALSE
           ccache -s
-          du -hs ~/.cache/ccache
       - name: EB-ConvergingNozzle TurbInflow run
         working-directory: ./Exec/RegTests/EB-ConvergingNozzle
         run: |
@@ -263,14 +207,62 @@ jobs:
           ./PeleC3d.gnu.ex turb_inflow_base.inp FILE=run_with_inflow.inp
       - name: EB-ConvergingNozzle TurbInflow debug report
         working-directory: ./Exec/RegTests/EB-ConvergingNozzle
+        run: ${COUNT_WARNINGS} build-output.txt
+      # Trims the cache to what this run used and saves it, on development
+      # only and only after a successful job. Reused (*save_ccache) by the
+      # other build jobs. The condition is save-ccache's own, checked here
+      # too so that a skipped step does not load the action: off
+      # development, the reference comparison leaves the submodule at
+      # development's commit.
+      - &save_ccache
+        name: Save Ccache
+        if: env.SAVE_CCACHE == 'true'
+        uses: ./Submodules/PelePhysics/.github/actions/save-ccache
+  NSCBC-Driver:
+    needs: Formatting
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Clone
+        uses: actions/checkout@v7
+        with:
+          submodules: 'recursive'
+      - name: Build AMReX 1D
         run: |
-          egrep "Warning:|Error:|warning:|error:" build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials|GNUmakefile|ThirdParty" \
-            | egrep -v "ld: warning:" | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > warnings.txt
-          cat warnings.txt
-          export return=$(tail -n 1 warnings.txt | awk '{print $2}')
-          exit ${return}
+          cmake -S Submodules/PelePhysics/Submodules/amrex -B ${{runner.temp}}/amrex1d-build \
+            -DCMAKE_INSTALL_PREFIX=${{runner.temp}}/amrex1d \
+            -DAMReX_SPACEDIM=1 -DAMReX_MPI=OFF -DAMReX_OMP=OFF -DAMReX_FORTRAN=OFF \
+            -DAMReX_PARTICLES=OFF -DAMReX_EB=OFF -DAMReX_PLOTFILE_TOOLS=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build ${{runner.temp}}/amrex1d-build -j $(nproc) --target install
+      - name: Driver, air
+        working-directory: ./Verification/NSCBC1D
+        run: |
+          cmake -S . -B build_air -DAMReX_DIR=${{runner.temp}}/amrex1d/lib/cmake/AMReX \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_air -j $(nproc)
+          ./build_air/nscbc1d
+      - name: Driver, LiDryer (reacting)
+        working-directory: ./Verification/NSCBC1D
+        run: |
+          cmake -S . -B build_lidryer -DAMReX_DIR=${{runner.temp}}/amrex1d/lib/cmake/AMReX \
+            -DPELE_MECHANISM=LiDryer -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_lidryer -j $(nproc)
+          ./build_lidryer/nscbc1d
+      - name: Driver, passive scalars
+        working-directory: ./Verification/NSCBC1D
+        run: |
+          cmake -S . -B build_adv -DAMReX_DIR=${{runner.temp}}/amrex1d/lib/cmake/AMReX \
+            -DPELE_NUM_ADV=2 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_adv -j $(nproc)
+          ./build_adv/nscbc1d
+      - name: Driver, SRK real gas (static checks)
+        working-directory: ./Verification/NSCBC1D
+        run: |
+          cmake -S . -B build_srk -DAMReX_DIR=${{runner.temp}}/amrex1d/lib/cmake/AMReX \
+            -DPELE_MECHANISM=LiDryer -DPELE_EOS=SRK -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_srk -j $(nproc)
+          ./build_srk/nscbc1d
+
   CPU-CMake:
     needs: Formatting
     runs-on: ${{matrix.os}}
@@ -281,210 +273,242 @@ jobs:
         build_type: [Release, Debug]
         dim: [2, 3]
         include:
+          # macOS: built only, as in PelePhysics' CI: macOS runners are slow
+          # and few, and the tests and the reference comparison run on Ubuntu.
           - os: macos-latest
             install_deps: brew install open-mpi libtool automake ccache
-            comp: llvm
             procs: $(sysctl -n hw.ncpu)
-            ccache_cache: /Users/runner/Library/Caches/ccache
-            reference_comparison: ON
+            build_only: true
           - os: ubuntu-24.04
-            install_deps: sudo apt-get update && sudo apt-get install -y libopenmpi-dev openmpi-bin libtool-bin
-            comp: gnu
+            # AMReX's script (compilers, OpenMPI), and libtool for MASA
+            # The shell's GITHUB_WORKSPACE: github.workspace is empty when the
+            # matrix is evaluated, before the job has a runner.
+            install_deps: ${GITHUB_WORKSPACE}/Submodules/PelePhysics/Submodules/amrex/.github/workflows/dependencies/dependencies.sh && sudo apt-get install -y libtool-bin
             procs: $(nproc)
-            ccache_cache: ~/.cache/ccache
-            reference_comparison: OFF
           - build_type: Release
             ctest_args: -LE no-ci
-            ccache_size: 250M
           - build_type: Debug
             ctest_args: -R eb-c12
-            ccache_size: 500M
         exclude:
           - os: macos-latest
             build_type: Debug
     env:
-      DO_REF_COMPARE: ${{matrix.reference_comparison == 'ON' && github.event_name != 'push'}}
+      # Compare with development (Release legs that run tests), except on
+      # development itself.
+      DO_REF_COMPARE: ${{matrix.build_type == 'Release' && !matrix.build_only && github.ref != 'refs/heads/development'}}
+      CACHE_KEY: ccache-${{github.workflow}}-${{github.job}}-${{matrix.os}}-${{matrix.dim}}-${{matrix.build_type}}
+      CTEST_ARGS: ${{matrix.ctest_args}}
+      # MetaPhysicL and MASA at fixed commits, which key their cached
+      # install (Restore MASA).
+      METAPHYSICL_COMMIT: cd1e57da8d7ede6121fa381d59ab47fa9b153d7f
+      MASA_COMMIT: 9c31838b49501d7925b60006b59b8a39c3ea4a73
     steps:
       - name: Clone
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: 'recursive'
+      # Before setup-python: the script deletes the hosted tool cache.
+      - name: Free Disk Space
+        if: runner.os == 'Linux'
+        run: ${{github.workspace}}/Submodules/PelePhysics/Submodules/amrex/.github/workflows/dependencies/ubuntu_free_disk_space.sh
       - name: Python
-        uses: actions/setup-python@v6
+        if: ${{ !matrix.build_only }}
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Setup
         run: |
           echo "NPROCS=${{matrix.procs}}" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESSLEVEL=10" >> $GITHUB_ENV
-          echo "CCACHE_LOGFILE=${{github.workspace}}/ccache.log.txt" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=${{matrix.ccache_size}}" >> $GITHUB_ENV
-          cmake -E make_directory ${{runner.workspace}}/deps
-          if [ "${RUNNER_OS}" != "macOS" ]; then
-            ${{github.workspace}}/Submodules/PelePhysics/Submodules/amrex/.github/workflows/dependencies/ubuntu_free_disk_space.sh
-          fi
+          # The Restore/Save MASA path, expanded for the builds. No commits in
+          # it (the cache key has them), so keep-caches.yml can restore it
+          # without parsing the key.
+          echo "MASA_INSTALL=${HOME}/.cache/masa-install" >> $GITHUB_ENV
       - name: Dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
         run: |
           # Install MPI
           ${{matrix.install_deps}}
-          # Install Python packages
-          python -m pip install --upgrade pip
-          pip install pynose numpy pandas setuptools
-      - name: Install Ccache
-        run: |
-          if [ "${RUNNER_OS}" != "macOS" ]; then
-            wget https://github.com/ccache/ccache/releases/download/v4.8/ccache-4.8-linux-x86_64.tar.xz
-            tar xvf ccache-4.8-linux-x86_64.tar.xz
-            sudo cp -f ccache-4.8-linux-x86_64/ccache /usr/local/bin/
-          fi
-      - name: Set Up Ccache
-        uses: actions/cache@v5
+      - name: Python packages
+        # Only the tests use them.
+        if: ${{ !matrix.build_only }}
+        run: pip install pynose numpy pandas setuptools
+      - *setup_ccache
+      - name: Toolchain ID
+        # The MPI and compiler versions, for the MASA key: a runner image
+        # with a new OpenMPI or compiler builds MASA again.
+        run: echo "TOOLCHAIN_ID=$({ mpirun --version; mpicc --version; } 2>&1 | shasum -a 256 | cut -c1-8)" >> $GITHUB_ENV
+      # Restore only, and save only from development (setup-ccache's
+      # SAVE_CCACHE), like the ccaches and PeleLMeX's Hypre install: a PR
+      # builds MASA itself if development has no copy.
+      - name: Restore MASA
+        id: cache-masa
+        uses: actions/cache/restore@v6
         with:
-          path: ${{matrix.ccache_cache}}
-          key: ccache-${{github.workflow}}-${{github.job}}-${{matrix.os}}-${{matrix.dim}}-${{matrix.build_type}}-git-${{github.sha}}
-          restore-keys: |
-               ccache-${{github.workflow}}-${{github.job}}-${{matrix.os}}-${{matrix.dim}}-${{matrix.build_type}}-git-
-      - name: MASA
+          path: ~/.cache/masa-install
+          key: masa-${{runner.os}}-${{runner.arch}}-${{env.TOOLCHAIN_ID}}-${{env.METAPHYSICL_COMMIT}}-${{env.MASA_COMMIT}}
+      - name: Build MASA
+        if: steps.cache-masa.outputs.cache-hit != 'true'
+        working-directory: ${{runner.temp}}
         run: |
-          # Install MetaPhysicL
-          cd ${{runner.workspace}}/deps
-          git clone --recursive https://github.com/roystgnr/MetaPhysicL.git ${{runner.workspace}}/deps/MetaPhysicL
-          cd ${{runner.workspace}}/deps/MetaPhysicL
+          clone() {
+            git clone -q --recursive "$1" "$2"
+            git -C "$2" checkout -q "$3"
+            git -C "$2" submodule update -q --init --recursive
+          }
+          clone https://github.com/roystgnr/MetaPhysicL.git MetaPhysicL ${METAPHYSICL_COMMIT}
+          cd MetaPhysicL
           ./bootstrap
-          ./configure --prefix="${{runner.workspace}}/deps/install/MetaPhysicL"
+          ./configure --prefix="${MASA_INSTALL}/MetaPhysicL"
           make -j ${{env.NPROCS}}
           make install
-          # Install MASA
-          cd ${{runner.workspace}}/deps
-          git clone --recursive https://github.com/manufactured-solutions/MASA.git ${{runner.workspace}}/deps/MASA
-          cd ${{runner.workspace}}/deps/MASA
+          cd ..
+          clone https://github.com/manufactured-solutions/MASA.git MASA ${MASA_COMMIT}
+          cd MASA
           ./bootstrap
           ./configure CXX='mpicxx -std=c++11' CC=mpicc \
-            METAPHYSICL_DIR="${{runner.workspace}}/deps/install/MetaPhysicL" \
-            --prefix="${{runner.workspace}}/deps/install/MASA"
+            METAPHYSICL_DIR="${MASA_INSTALL}/MetaPhysicL" \
+            --prefix="${MASA_INSTALL}/MASA"
           make -j ${{env.NPROCS}}
           make install
+      - name: Save MASA
+        if: env.SAVE_CCACHE == 'true' && steps.cache-masa.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/masa-install
+          key: ${{steps.cache-masa.outputs.cache-primary-key}}
       - name: Configure
         run: |
-          cmake -B${{runner.workspace}}/build-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}} \
-          -DCMAKE_INSTALL_PREFIX:PATH=${{runner.workspace}}/install-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}} \
+          # CMake File API query, for Build's ctest_targets.py.
+          QUERY=${{runner.workspace}}/build/.cmake/api/v1/query
+          mkdir -p ${QUERY}
+          touch ${QUERY}/codemodel-v2
+          cmake -B${{runner.workspace}}/build \
+          -DCMAKE_INSTALL_PREFIX:PATH=${{runner.workspace}}/install \
           -DCMAKE_BUILD_TYPE:STRING=${{matrix.build_type}} \
           -DCMAKE_VERBOSE_MAKEFILE:BOOL=ON \
           -DPELE_DIM:STRING=${{matrix.dim}} \
           -DPELE_ENABLE_MPI:BOOL=ON \
+          -DAMReX_TESTING:BOOL=ON \
           -DMPIEXEC_PREFLAGS:STRING=--oversubscribe \
           -DPELE_ENABLE_FCOMPARE_FOR_TESTS:BOOL=OFF \
           -DPELE_ENABLE_MASA:BOOL=ON \
-          -DPELE_SAVE_GOLDS:BOOL=${{matrix.reference_comparison}} \
-          -DPELE_SAVED_GOLDS_DIRECTORY=${{runner.workspace}}/build-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}} \
+          -DPELE_SAVE_GOLDS:BOOL=${{env.DO_REF_COMPARE == 'true' && 'ON' || 'OFF'}} \
+          -DPELE_SAVED_GOLDS_DIRECTORY=${{runner.workspace}}/build \
           -DPELE_EXCLUDE_BUILD_IN_CI:BOOL=ON \
-          -DMASA_ROOT:PATH=${{runner.workspace}}/deps/install/MASA \
-          -DCMAKE_CXX_COMPILER_LAUNCHER:STRING=ccache \
+          -DMASA_ROOT:PATH=${MASA_INSTALL}/MASA \
           ${{github.workspace}}
       - name: Build
         run: |
           ccache -z
-            cmake --build ${{runner.workspace}}/build-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}} \
-            --parallel ${{env.NPROCS}} 2>&1 | tee -a ${{runner.workspace}}/build-output.txt; \
-          if [ ${PIPESTATUS[0]} -ne 0 ]; then exit 1; fi \
-      - name: Ccache Report
-        run: |
+          # Debug runs one test (CTEST_ARGS): build just the executables it
+          # runs, as the reference build does. Release builds everything.
+          BUILD_DIR=${{runner.workspace}}/build
+          TARGETS=""
+          if [ "${{matrix.build_type}}" = Debug ]; then
+            TARGETS=$(python3 ${{github.workspace}}/Submodules/PelePhysics/.github/scripts/ctest_targets.py ${BUILD_DIR} ${CTEST_ARGS}) \
+              || { echo "::warning::could not list the test targets, building all"; TARGETS=""; }
+          fi
+          echo "Building: ${TARGETS:-all targets}"
+          cmake --build ${BUILD_DIR} --parallel ${{env.NPROCS}} ${TARGETS:+--target ${TARGETS}} \
+            2>&1 | tee -a ${{runner.workspace}}/build-output.txt
           ccache -s
-          du -hs ${{matrix.ccache_cache}}
-      - name: Report
-        run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          egrep "Warning:|Error:|warning:|error:" ${{runner.workspace}}/build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials" \
-            | egrep -v "ld: warning:" | egrep -v "lto-wrapper: warning:" | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > ${{runner.workspace}}/build-output-warnings.txt
-          cat ${{runner.workspace}}/build-output-warnings.txt
-          export return=$(tail -n 1 ${{runner.workspace}}/build-output-warnings.txt | awk '{print $2}')
-          exit ${return}
       - name: Test
-        working-directory: ${{runner.workspace}}/build-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}}
-        run: |
-          ctest ${{matrix.ctest_args}} -VV --output-on-failure
+        if: ${{ !matrix.build_only }}
+        working-directory: ${{runner.workspace}}/build
+        run: ctest ${CTEST_ARGS} -VV --output-on-failure
       - name: Checkout Reference Version
         if: env.DO_REF_COMPARE == 'true'
-        run : |
-          git remote add amrexcomb https://github.com/Pele-Suite/PeleC.git
-          git fetch amrexcomb development --depth=1
-          git checkout amrexcomb/development
+        run: |
+          # Development is checked out over this work tree, so the reference
+          # build sits next to it exactly as development's own build does and,
+          # with CCACHE_BASEDIR, hits development's cache entries. Keep this
+          # PR's PelePhysics CI scripts (ctest_targets.py, count_warnings.sh)
+          # for the steps after the checkout: development's submodule may not
+          # have them, or have older ones. The problem matchers go with them,
+          # as count_warnings.sh finds gcc.json next to its own directory.
+          mkdir -p ${{runner.temp}}/pelephysics-ci
+          cp -R ${{github.workspace}}/Submodules/PelePhysics/.github/scripts \
+            ${{github.workspace}}/Submodules/PelePhysics/.github/problem-matchers \
+            ${{runner.temp}}/pelephysics-ci/
+          git fetch --depth=1 https://github.com/Pele-Suite/PeleC.git development
+          git checkout FETCH_HEAD
           git submodule update --recursive --depth=1
       - name: Configure Reference Version
         if: env.DO_REF_COMPARE == 'true'
-        run : |
-          cmake -B${{runner.workspace}}/build-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}}-reference \
-          -DCMAKE_INSTALL_PREFIX:PATH=${{runner.workspace}}/install-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}}-reference  \
+        run: |
+          # CMake File API query: the configure writes the codemodel that
+          # ctest_targets.py reads to map test commands to targets.
+          QUERY=${{runner.workspace}}/build-reference/.cmake/api/v1/query
+          mkdir -p ${QUERY}
+          touch ${QUERY}/codemodel-v2
+          cmake -B${{runner.workspace}}/build-reference \
+          -DCMAKE_INSTALL_PREFIX:PATH=${{runner.workspace}}/install-reference  \
           -DCMAKE_BUILD_TYPE:STRING=${{matrix.build_type}} \
           -DCMAKE_VERBOSE_MAKEFILE:BOOL=ON \
           -DPELE_DIM:STRING=${{matrix.dim}} \
           -DPELE_ENABLE_MPI:BOOL=ON \
+          -DAMReX_TESTING:BOOL=ON \
           -DMPIEXEC_PREFLAGS:STRING=--oversubscribe \
           -DPELE_ENABLE_FCOMPARE:BOOL=ON \
           -DPELE_ENABLE_FCOMPARE_FOR_TESTS:BOOL=ON \
-          -DPELE_REFERENCE_GOLDS_DIRECTORY:STRING=${{runner.workspace}}/build-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}} \
+          -DPELE_REFERENCE_GOLDS_DIRECTORY:STRING=${{runner.workspace}}/build \
           -DPELE_ENABLE_MASA:BOOL=ON \
           -DPELE_EXCLUDE_BUILD_IN_CI:BOOL=ON \
           -DPELE_SKIP_NON_FCOMPARE_TESTS:BOOL=ON \
-          -DMASA_ROOT:PATH=${{runner.workspace}}/deps/install/MASA \
-          -DCMAKE_CXX_COMPILER_LAUNCHER:STRING=ccache \
+          -DMASA_ROOT:PATH=${MASA_INSTALL}/MASA \
           ${{github.workspace}}
       - name: Build Reference Version
         if: env.DO_REF_COMPARE == 'true'
-        run : |
+        run: |
           ccache -z
-            cmake --build ${{runner.workspace}}/build-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}}-reference \
-            --parallel ${{env.NPROCS}}
+          # The reference build only produces plotfiles for the comparison:
+          # build just the executables its tests run.
+          BUILD_DIR=${{runner.workspace}}/build-reference
+          TARGETS=$(python3 ${{runner.temp}}/pelephysics-ci/scripts/ctest_targets.py ${BUILD_DIR} ${CTEST_ARGS}) \
+            || { echo "::warning::could not list the test targets, building all"; TARGETS=""; }
+          echo "Building: ${TARGETS:-all targets}"
+          cmake --build ${BUILD_DIR} --parallel ${{env.NPROCS}} ${TARGETS:+--target ${TARGETS}}
           ccache -s
-          du -hs ${{matrix.ccache_cache}}
       - name: Test Reference and Compare
         if: env.DO_REF_COMPARE == 'true'
-        working-directory: ${{runner.workspace}}/build-${{matrix.dim}}d-${{matrix.os}}-${{matrix.build_type}}-reference
-        run : |
-          ctest ${{matrix.ctest_args}} -VV --output-on-failure
+        working-directory: ${{runner.workspace}}/build-reference
+        run: ctest ${CTEST_ARGS} -VV --output-on-failure
+      - *save_ccache
+      # After Save Ccache, so that a warning does not stop development saving
+      # its cache (as in PelePhysics' CI), and also after a failed build.
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          # After Checkout Reference Version, the submodule is development's:
+          # use the copy of this PR's script taken before it.
+          COPY=${{runner.temp}}/pelephysics-ci/scripts/count_warnings.sh
+          if [ -e "${COPY}" ]; then COUNT_WARNINGS=${COPY}; fi
+          ${COUNT_WARNINGS} ${{runner.workspace}}/build-output.txt
 
   CPU-CMake-SINGLE:
     needs: Formatting
     runs-on: ubuntu-24.04
+    env:
+      CACHE_KEY: ccache-${{github.workflow}}-${{github.job}}-${{matrix.dim}}-single
     strategy:
       fail-fast: false
       matrix:
         dim: [2, 3]
     steps:
       - name: Clone
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: 'recursive'
-      - name: Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
       - name: Dependencies
         run: |
-          # Install MPI
-          sudo apt-get update && sudo apt-get install -y libopenmpi-dev openmpi-bin libtool-bin
+          # AMReX's script: compilers and OpenMPI
+          ${{github.workspace}}/Submodules/PelePhysics/Submodules/amrex/.github/workflows/dependencies/dependencies.sh
       - name: Setup
         run: |
           echo "NPROCS=$(nproc)" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESSLEVEL=10" >> $GITHUB_ENV
-          echo "CCACHE_LOGFILE=${{github.workspace}}/ccache.log.txt" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=50M" >> $GITHUB_ENV
-      - name: Install Ccache
-        run: |
-          wget https://github.com/ccache/ccache/releases/download/v4.8/ccache-4.8-linux-x86_64.tar.xz
-          tar xvf ccache-4.8-linux-x86_64.tar.xz
-          sudo cp -f ccache-4.8-linux-x86_64/ccache /usr/local/bin/
-      - name: Set Up Ccache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{github.workflow}}-${{github.job}}-${{matrix.dim}}-single-git-${{github.sha}}
-          restore-keys: |
-               ccache-${{github.workflow}}-${{github.job}}-${{matrix.dim}}-single-git-
+      - *setup_ccache
       - name: Configure
         run: |
           cmake -B${{runner.workspace}}/build-${{matrix.dim}}d-single \
@@ -499,77 +523,43 @@ jobs:
           -DPELE_ENABLE_FCOMPARE_FOR_TESTS:BOOL=OFF \
           -DPELE_ENABLE_MASA:BOOL=OFF \
           -DPELE_EXCLUDE_BUILD_IN_CI:BOOL=ON \
-          -DCMAKE_CXX_COMPILER_LAUNCHER:STRING=ccache \
           ${{github.workspace}}
       - name: Build
         run: |
           ccache -z
-            cmake --build ${{runner.workspace}}/build-${{matrix.dim}}d-single \
-            --parallel ${{env.NPROCS}} 2>&1 | tee -a ${{runner.workspace}}/build-output.txt; \
-          if [ ${PIPESTATUS[0]} -ne 0 ]; then exit 1; fi \
-      - name: Ccache Report
-        run: |
+          cmake --build ${{runner.workspace}}/build-${{matrix.dim}}d-single \
+            --parallel ${{env.NPROCS}} 2>&1 | tee -a ${{runner.workspace}}/build-output.txt
           ccache -s
-          du -hs ~/.cache/ccache
+      - *save_ccache
+      # After Save Ccache, so that a warning does not stop development saving
+      # its cache (as in PelePhysics' CI), and also after a failed build.
       - name: Report
-        run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          egrep "Warning:|Error:|warning:|error:" ${{runner.workspace}}/build-output.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials" \
-            | egrep -v "ld: warning:" | egrep -v "lto-wrapper: warning:" | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > ${{runner.workspace}}/build-output-warnings.txt
-          cat ${{runner.workspace}}/build-output-warnings.txt
-          export return=$(tail -n 1 ${{runner.workspace}}/build-output-warnings.txt | awk '{print $2}')
-          exit ${return}
-      #- name: Test
-      #  working-directory: ${{runner.workspace}}/build-${{matrix.dim}}d-single
-      #  run: |
-      #    ctest -LE no-ci -VV --output-on-failure
+        if: ${{ !cancelled() }}
+        run: ${COUNT_WARNINGS} ${{runner.workspace}}/build-output.txt
 
   GPU-Nvidia:
     name: GPU-CUDA
     needs: [Formatting, CPU-GNUmake]
     runs-on: ubuntu-24.04
+    env:
+      CACHE_KEY: ccache-${{github.workflow}}-${{github.job}}
     steps:
       - name: Clone
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: 'recursive'
       - name: Setup
         run: |
           echo "NPROCS=$(nproc)" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESSLEVEL=10" >> $GITHUB_ENV
-          echo "CCACHE_LOGFILE=${{github.workspace}}/ccache.log.txt" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=300M" >> $GITHUB_ENV
+      # PelePhysics' script (AMReX's, plus what Pele needs), which also puts
+      # the toolkit on PATH for the later steps.
       - name: Dependencies
         run: |
           ${{github.workspace}}/Submodules/PelePhysics/Submodules/amrex/.github/workflows/dependencies/ubuntu_free_disk_space.sh
-          wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get install -y cuda-command-line-tools-12-6 \
-              cuda-compiler-12-6 cuda-minimal-build-12-6 \
-              cuda-nvml-dev-12-6 cuda-nvtx-12-6 \
-              libcurand-dev-12-6 cuda-cupti-dev-12-6 \
-              libcusolver-dev-12-6 libcusparse-dev-12-6 \
-              libcublas-dev-12-6 libcurand-dev-12-6 libnvjitlink-12-6
-      - name: Install Ccache
-        run: |
-          wget https://github.com/ccache/ccache/releases/download/v4.8/ccache-4.8-linux-x86_64.tar.xz
-          tar xvf ccache-4.8-linux-x86_64.tar.xz
-          sudo cp -f ccache-4.8-linux-x86_64/ccache /usr/local/bin/
-      - name: Set Up Ccache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{github.workflow}}-${{github.job}}-git-${{github.sha}}
-          restore-keys: |
-               ccache-${{github.workflow}}-${{github.job}}-git-
+          ${{github.workspace}}/Submodules/PelePhysics/.github/workflows/dependencies/dependencies_cuda.sh
+      - *setup_ccache
       - name: Configure
         run: |
-          export PATH=/usr/local/nvidia/bin:/usr/local/cuda-12.6/bin:${PATH}
-          export LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda-12.6/lib:${LD_LIBRARY_PATH}
           cmake -Bbuild-cuda \
             -DCMAKE_BUILD_TYPE:STRING=Release \
             -DCMAKE_VERBOSE_MAKEFILE:BOOL=ON \
@@ -578,63 +568,35 @@ jobs:
             -DPELE_EXCLUDE_BUILD_IN_CI:BOOL=ON \
             -DAMReX_CUDA_ERROR_CAPTURE_THIS:BOOL=ON \
             -DCMAKE_CUDA_ARCHITECTURES:STRING=80 \
-            -DCMAKE_CUDA_COMPILER_LAUNCHER:STRING=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER:STRING=ccache \
             ${{github.workspace}}
       - name: Build
         run: |
           ccache -z
           cmake --build build-cuda --parallel ${{env.NPROCS}}
-      - name: Ccache Report
-        run: |
           ccache -s
-          du -hs ~/.cache/ccache
+      - *save_ccache
   GPU-AMD:
     name: GPU-HIP
     needs: [Formatting, CPU-GNUmake]
     runs-on: ubuntu-24.04
+    env:
+      CACHE_KEY: ccache-${{github.workflow}}-${{github.job}}
     steps:
       - name: Clone
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: 'recursive'
       - name: Setup
         run: |
           echo "NPROCS=$(nproc)" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESSLEVEL=10" >> $GITHUB_ENV
-          echo "CCACHE_LOGFILE=${{github.workspace}}/ccache.log.txt" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=250M" >> $GITHUB_ENV
+      # PelePhysics' script: AMReX's ROCm install (ROCm 7.2.4, only the
+      # packages the Pele builds use), with ROCm on PATH for the later steps.
       - name: Dependencies
-        run: |
-          ${{github.workspace}}/Submodules/PelePhysics/Submodules/amrex/.github/workflows/dependencies/ubuntu_free_disk_space.sh
-          sudo mkdir --parents --mode=0755 /etc/apt/keyrings
-          wget https://repo.radeon.com/rocm/rocm.gpg.key -O - | gpg --dearmor | sudo tee /etc/apt/keyrings/rocm.gpg > /dev/null
-          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.3.3 noble main" | sudo tee --append /etc/apt/sources.list.d/rocm.list
-          echo -e 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600' | sudo tee /etc/apt/preferences.d/rocm-pin-600
-          echo 'export PATH=/opt/rocm/llvm/bin:/opt/rocm/bin:/opt/rocm/profiler/bin:/opt/rocm/opencl/bin:$PATH' | sudo tee -a /etc/profile.d/rocm.sh
-          sudo apt-get update
-          sudo apt-get install -y rocm-dev rocrand-dev rocprim-dev hiprand-dev
-      - name: Install Ccache
-        run: |
-          wget https://github.com/ccache/ccache/releases/download/v4.8/ccache-4.8-linux-x86_64.tar.xz
-          tar xvf ccache-4.8-linux-x86_64.tar.xz
-          sudo cp -f ccache-4.8-linux-x86_64/ccache /usr/local/bin/
-      - name: Set Up Ccache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{github.workflow}}-${{github.job}}-git-${{github.sha}}
-          restore-keys: |
-               ccache-${{github.workflow}}-${{github.job}}-git-
+        run: ${{github.workspace}}/Submodules/PelePhysics/.github/workflows/dependencies/dependencies_hip.sh
+      - *setup_ccache
       - name: Configure
         run: |
-          source /etc/profile.d/rocm.sh
-          which clang
-          which clang++
-          which hipcc
           hipcc --version
-          hipconfig --full
           cmake -B${{runner.workspace}}/build-hip \
           -DCMAKE_BUILD_TYPE:STRING=Release \
           -DCMAKE_VERBOSE_MAKEFILE:BOOL=ON \
@@ -650,60 +612,42 @@ jobs:
           -DAMReX_GPU_RDC:BOOL=OFF \
           -DPELE_ENABLE_FCOMPARE_FOR_TESTS:BOOL=OFF \
           -DPELE_ENABLE_MASA:BOOL=OFF \
-          -DCMAKE_CXX_COMPILER_LAUNCHER:STRING=ccache \
           ${{github.workspace}}
       - name: Build
         run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          source /etc/profile.d/rocm.sh
           ccache -z
           cmake --build ${{runner.workspace}}/build-hip --parallel ${{env.NPROCS}}
-      - name: Ccache Report
-        run: |
           ccache -s
-          du -hs ~/.cache/ccache
+      - *save_ccache
   GPU-Intel:
     name: GPU-SYCL
     needs: [Formatting, CPU-GNUmake]
     runs-on: ubuntu-24.04
+    env:
+      CACHE_KEY: ccache-${{github.workflow}}-${{github.job}}
     steps:
       - name: Clone
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: 'recursive'
       - name: Setup
         run: |
           echo "NPROCS=$(nproc)" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESSLEVEL=10" >> $GITHUB_ENV
-          echo "CCACHE_LOGFILE=${{github.workspace}}/ccache.log.txt" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=200M" >> $GITHUB_ENV
-          echo "CCACHE_DEPEND=1" >> $GITHUB_ENV
+      # PelePhysics' script: AMReX's oneAPI install, with oneAPI's
+      # environment (setvars.sh) loaded in the later steps.
       - name: Dependencies
         run: |
           ${{github.workspace}}/Submodules/PelePhysics/Submodules/amrex/.github/workflows/dependencies/ubuntu_free_disk_space.sh
-          sudo wget https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB
-          sudo apt-key add GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB
-          echo "deb https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneAPI.list
-          sudo apt-get update
-          sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp intel-oneapi-mkl-devel
-      - name: Install Ccache
-        run: |
-          wget https://github.com/ccache/ccache/releases/download/v4.8/ccache-4.8-linux-x86_64.tar.xz
-          tar xvf ccache-4.8-linux-x86_64.tar.xz
-          sudo cp -f ccache-4.8-linux-x86_64/ccache /usr/local/bin/
+          ${{github.workspace}}/Submodules/PelePhysics/.github/workflows/dependencies/dependencies_dpcpp.sh
+      # Depend mode, as AMReX's oneAPI jobs: hash the headers the compiler
+      # lists instead of preprocessing, which is slow with icpx.
       - name: Set Up Ccache
-        uses: actions/cache@v5
+        uses: ./Submodules/PelePhysics/.github/actions/setup-ccache
         with:
-          path: ~/.cache/ccache
-          key: ccache-${{github.workflow}}-${{github.job}}-git-${{github.sha}}
-          restore-keys: |
-               ccache-${{github.workflow}}-${{github.job}}-git-
+          key: ${{env.CACHE_KEY}}
+          depend: true
       - name: Configure
         run: |
-          set +e
-          source /opt/intel/oneapi/setvars.sh
-          set -e
           cmake -B${{runner.workspace}}/build-sycl \
             -DCMAKE_BUILD_TYPE:STRING=Release \
             -DCMAKE_VERBOSE_MAKEFILE:BOOL=ON \
@@ -715,150 +659,53 @@ jobs:
             -DPELE_ENABLE_FCOMPARE_FOR_TESTS:BOOL=OFF \
             -DPELE_ENABLE_SYCL:BOOL=ON \
             -DPELE_EXCLUDE_BUILD_IN_CI:BOOL=ON \
-            -DCMAKE_CXX_COMPILER_LAUNCHER:STRING=ccache \
             ${{github.workspace}}
       - name: Build
         run: |
-          set +e
-          source /opt/intel/oneapi/setvars.sh
-          set -e
           ccache -z
           cmake --build ${{runner.workspace}}/build-sycl --parallel ${{env.NPROCS}}
-      - name: Ccache Report
-        run: |
           ccache -s
-          du -hs ~/.cache/ccache
-#  Lint-cppcheck:
-#    needs: Formatting
-#    runs-on: macos-12
-#    steps:
-#      - name: Clone
-#        uses: actions/checkout@v6
-#        with:
-#          submodules: 'recursive'
-#      - name: Dependencies
-#        run: |
-#          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=TRUE
-#          wget https://raw.githubusercontent.com/Homebrew/homebrew-core/9b0e3d32f590458ae9e5dbf01943b39845b5315e/Formula/cppcheck.rb
-#          brew install cppcheck.rb
-#      - name: Configure
-#        run: |
-#          cmake -B${{runner.workspace}}/build-cppcheck \
-#          -DPELE_ENABLE_MPI:BOOL=OFF \
-#          -DPELE_ENABLE_FCOMPARE_FOR_TESTS:BOOL=OFF \
-#          -DPELE_ENABLE_MASA:BOOL=OFF \
-#          -DPELE_ENABLE_CPPCHECK:BOOL=ON \
-#          ${{github.workspace}}
-#      - name: Check
-#        working-directory: ${{runner.workspace}}/build-cppcheck
-#        run: make cppcheck
-#      - name: Full report
-#        working-directory: ${{runner.workspace}}/build-cppcheck/cppcheck
-#        run: cat cppcheck-full-report.txt
-#      - name: Short report
-#        working-directory: ${{runner.workspace}}/build-cppcheck/cppcheck
-#        run: |
-#          echo "::add-matcher::.github/problem-matchers/cppcheck.json"
-#          awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' < cppcheck-report.txt > cppcheck-warnings.txt
-#          cat cppcheck-warnings.txt
-#          export return=$(tail -n 1 cppcheck-warnings.txt | awk '{print $2}')
-#          exit ${return}
+      - *save_ccache
+  # clang-tidy with PelePhysics' shared checks and actions (see
+  # setup-clang-tidy's description).
   Lint-clang-tidy:
     needs: Formatting
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read  # the clang-tidy databases of earlier runs
     steps:
       - name: Clone
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: 'recursive'
-      - name: Setup
-        run: |
-          echo "NPROCS=$(nproc)" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
-          echo "CCACHE_COMPRESSLEVEL=10" >> $GITHUB_ENV
-          echo "CCACHE_LOGFILE=${{github.workspace}}/ccache.log.txt" >> $GITHUB_ENV
-          echo "CCACHE_EXTRAFILES=${{github.workspace}}/.clang-tidy" >> $GITHUB_ENV
-          echo "CCACHE_MAXSIZE=100M" >> $GITHUB_ENV
-          echo "CTCACHE_DIR=~/.cache/ctcache" >> $GITHUB_ENV
-      - name: Install Ccache
-        run: |
-          wget https://github.com/ccache/ccache/releases/download/v4.8/ccache-4.8-linux-x86_64.tar.xz
-          sudo curl https://raw.githubusercontent.com/matus-chochlik/ctcache/7fd516e91c17779cbc6fc18bd119313d9532dd90/clang-tidy-cache -Lo /usr/bin/clang-tidy-cache
-          tar xvf ccache-4.8-linux-x86_64.tar.xz
-          sudo cp -f ccache-4.8-linux-x86_64/ccache /usr/local/bin/
-          sudo chmod +x /usr/bin/clang-tidy-cache
-          mkdir -p ~/.cache/ctcache
-      - name: Set Up Ccache
-        uses: actions/cache@v5
+      - name: Set Up Clang-Tidy
+        uses: ./Submodules/PelePhysics/.github/actions/setup-clang-tidy
         with:
-          path: ~/.cache
-          key: ccache-${{github.workflow}}-${{github.job}}-git-${{github.sha}}
-          restore-keys: |
-               ccache-${{github.workflow}}-${{github.job}}-git-
+          name: PeleC
       - name: Configure
-        # Same workaround as PelePhysics' downstream clang-tidy jobs: clang 18's
-        # optimizer crashes on AMReX_EB_STL_utils.cpp (-O3 with
-        # -ffp-exception-behavior=maytrap); -O0 sidesteps it while Release keeps
-        # NDEBUG. This job only compiles for the analysis.
         run: |
-          cmake -B${{runner.workspace}}/build-clang-tidy \
-          -DCMAKE_BUILD_TYPE:STRING=Release \
-          -DCMAKE_C_FLAGS_RELEASE:STRING="-O0 -DNDEBUG" \
-          -DCMAKE_CXX_FLAGS_RELEASE:STRING="-O0 -DNDEBUG" \
-          -DCMAKE_VERBOSE_MAKEFILE:BOOL=ON \
-          -DCMAKE_CXX_COMPILER:STRING=clang++ \
-          -DCMAKE_C_COMPILER:STRING=clang \
-          -DPELE_ENABLE_MPI:BOOL=OFF \
-          -DPELE_ENABLE_FCOMPARE_FOR_TESTS:BOOL=OFF \
+          cmake -C Submodules/PelePhysics/Support/clang-tidy/build.cmake \
+          -B${{runner.workspace}}/build-clang-tidy \
           -DPELE_ENABLE_MASA:BOOL=OFF \
-          -DPELE_ENABLE_CLANG_TIDY:BOOL=ON \
           -DPELE_EXCLUDE_BUILD_IN_CI:BOOL=ON \
-          -DCMAKE_CXX_COMPILER_LAUNCHER:STRING=ccache \
           ${{github.workspace}}
       - name: Check
-        working-directory: ${{runner.workspace}}/build-clang-tidy
-        run: |
-          cmake --build . --parallel ${{env.NPROCS}} 2>&1 | tee -a clang-tidy-full-report.txt
-          egrep "Warning:|Error:|warning:|error:" clang-tidy-full-report.txt \
-            | egrep -v "Submodules/amrex|Submodules/sundials" \
-            | egrep -v "ld: warning:" | sort | uniq \
-            | awk 'BEGIN{i=0}{print $0}{i++}END{print "Warnings: "i}' > clang-tidy-warnings.txt
-      - name: Ccache Report
-        run: |
-          ls ~/.cache
-          ls ~/.cache/ccache
-          du -hs ~/.cache/ccache
-          ls ~/.cache/ctcache
-          du -hs ~/.cache/ctcache
-          ccache -s
-      - name: Full report
-        working-directory: ${{runner.workspace}}/build-clang-tidy
-        run: cat clang-tidy-full-report.txt
-      - name: Short report
-        working-directory: ${{runner.workspace}}/build-clang-tidy
-        run: |
-          echo "::add-matcher::.github/problem-matchers/gcc.json"
-          cat clang-tidy-warnings.txt
-          export return=$(tail -n 1 clang-tidy-warnings.txt | awk '{print $2}')
-          exit ${return}
+        uses: ./Submodules/PelePhysics/.github/actions/run-clang-tidy
+        with:
+          build-dir: ${{runner.workspace}}/build-clang-tidy
   Lint-codeql:
     needs: Formatting
     runs-on: ubuntu-24.04
     steps:
       - name: Clone
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: 'recursive'
-      - name: Initialize CodeQL
-        uses: github/codeql-action/init@v4
-        with:
-          languages: cpp
-          queries: +security-and-quality
-          config-file: ./.github/codeql/codeql-config.yml
       - name: Configure
         run: |
           echo "NPROCS=$(nproc)" >> $GITHUB_ENV
-          cmake -B${{runner.workspace}}/build-codeql \
+          cmake -G "Unix Makefiles" -B${{runner.workspace}}/build-codeql \
           -DCMAKE_BUILD_TYPE:STRING=Debug \
           -DCMAKE_CXX_COMPILER:STRING=clang++ \
           -DCMAKE_C_COMPILER:STRING=clang \
@@ -868,9 +715,37 @@ jobs:
           -DPELE_EXCLUDE_BUILD_IN_CI:BOOL=ON \
           -DPELE_ENABLE_CLANG_TIDY:BOOL=OFF \
           ${{github.workspace}}
-      - name: Build
+      # Builds the submodules' targets before CodeQL starts, so that it does
+      # not extract their compiled sources, whose results are filtered out
+      # below anyway (their headers are still analysed through PeleC's).
+      # A submodule's directory builds all its targets in parallel, where the
+      # top-level Makefile builds a list of targets one at a time. No ccache
+      # in this job: CodeQL sees only the compiles that run, and a launcher
+      # would also serve the build below.
+      - name: Prebuild the submodules
+        working-directory: ${{runner.workspace}}/build-codeql
         run: |
-          cmake --build ${{runner.workspace}}/build-codeql --parallel ${{env.NPROCS}}
+          for dir in Submodules/PelePhysics/Submodules/amrex \
+                     Submodules/PelePhysics/Submodules/sundials; do
+            make -C "${dir}" -j ${{env.NPROCS}}
+          done
+          libs=$(make help | sed -n 's/^\.\.\. \(PelePhysicsLib-[^ ]*\).*/\1/p')
+          if [ -z "${libs}" ]; then
+            echo "::error::No PelePhysicsLib-* targets to prebuild"
+            exit 1
+          fi
+          make -j ${{env.NPROCS}} ${libs}
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: cpp
+          queries: +security-and-quality
+          config-file: ./.github/codeql/codeql-config.yml
+          # No TRAP cache: one is about 1.5 GB, against the 10 GB that the
+          # ccaches share.
+          trap-caching: false
+      - name: Build
+        run: cmake --build ${{runner.workspace}}/build-codeql --parallel ${{env.NPROCS}}
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
         with:
@@ -878,11 +753,12 @@ jobs:
           upload: False
           output: sarif-results
       - name: Filter CodeQL sarif
-        uses: advanced-security/filter-sarif@v1
+        uses: advanced-security/filter-sarif@2da736ff05ef065cb2894ac6892e47b5eac2c3c0 # v1.1
         with:
           patterns: |
             -**/Submodules/sundials/**
             -**/Submodules/amrex/**
+            -**/Submodules/PelePhysics/**
           input: sarif-results/cpp.sarif
           output: sarif-results/cpp.sarif
       - name: Upload CodeQL sarif
@@ -890,20 +766,25 @@ jobs:
         with:
           sarif_file: sarif-results/cpp.sarif
   Lint-codespell:
-    needs: Formatting
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - name: Clone
-        uses: actions/checkout@v6
-        with:
-          submodules: false
-      - name: Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install codespell
+        uses: actions/checkout@v7
+      # pipx is on the runner: no Python setup or install step, as in
+      # PelePhysics' CI.
       - name: Run codespell
-        run: codespell
+        run: pipx run codespell
+
+  # The one check for branch protection to require. A job skipped by its own
+  # `if:` (docs-only changes) does not expand its matrix, so its per-entry
+  # checks never report and a PR requiring them waits forever; skipped jobs
+  # pass here. It also fails when Detect-Changes fails, which would otherwise
+  # skip every build. As PelePhysics' CI-Status.
+  CI-Status:
+    needs: [Detect-Changes, Formatting, CPU-GNUmake, NSCBC-Driver, CPU-CMake, CPU-CMake-SINGLE, GPU-Nvidia, GPU-AMD, GPU-Intel, Lint-codeql, Lint-codespell, Lint-clang-tidy]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the job results
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
