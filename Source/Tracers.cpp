@@ -38,12 +38,22 @@ enum Flag {
 constexpr Real never = std::numeric_limits<Real>::infinity();
 
 bool
-due(Real event, Real time)
+due(Real event, Real time, Real interval = 0)
 {
-  return event <= time ||
-         (std::isfinite(event) &&
-          event - time <=
-            32 * std::numeric_limits<Real>::epsilon() * std::abs(event));
+  if (event <= time) {
+    return true;
+  }
+  if (!std::isfinite(event)) {
+    return false;
+  }
+  // Solver time is accumulated by addition, while events are indexed by
+  // multiplication. Allow drift of a tiny fraction of one sampling interval
+  // when comparing the two clocks. Keep schedule-only comparisons strict.
+  constexpr Real eps = std::numeric_limits<Real>::epsilon();
+  const Real scale = std::abs(event);
+  const Real tolerance = std::max(
+    32 * eps * scale, std::sqrt(eps) * std::min(interval, scale));
+  return event - time <= tolerance;
 }
 
 struct Schedule
@@ -249,7 +259,8 @@ struct Tracks
   bool recording(Real birth, Real time) const
   {
     const Real start = birth + record_delay;
-    return due(start, time) && due(time, start + record_duration);
+    return due(start, time, sample.interval) &&
+           due(time, start + record_duration, sample.interval);
   }
 
   void inject(Real time)
@@ -559,7 +570,7 @@ Tracks::write(
     row[n++] = trigger;
     row[n++] = hot;
     row[n++] = end;
-    if (due(end, time)) {
+    if (due(end, time, sample.interval)) {
       p.id().make_invalid();
     }
   }
@@ -775,12 +786,13 @@ PeleC::tracer_limit_dt(Real time, Real& dt)
     amrex::Abort("Tracer schedule did not advance");
   }
   // Do not perturb a step already aligned to within roundoff.
-  if (due(event, time + dt) && due(time + dt, event)) {
+  const Real interval = tracks->sample.interval;
+  if (due(event, time + dt, interval) && due(time + dt, event, interval)) {
     return;
   }
   if (gap <= dt) {
     dt = gap;
-  } else if (gap < 2 * dt) {
+  } else if (gap < 2 * dt && !due(time + 2 * dt, event, interval)) {
     dt = 0.5 * gap;
   }
 }
@@ -820,7 +832,7 @@ PeleC::tracer_advance(int iteration)
                      attrs.GetRealData(Trigger)[index],
                      attrs.GetRealData(Combustion)[index]));
           }
-          if (!due(new_time, end)) {
+          if (!due(new_time, end, t.sample.interval)) {
             p.id().make_invalid();
             return;
           }
@@ -865,10 +877,10 @@ PeleC::tracer_sync(Real time)
   }
   BL_PROFILE("PeleC::tracer_sync()");
   auto& t = *tracks;
-  if (due(t.seed.next(), time)) {
+  if (due(t.seed.next(), time, t.sample.interval)) {
     t.inject(time);
   }
-  if (!due(t.sample.next(), time)) {
+  if (!due(t.sample.next(), time, t.sample.interval)) {
     return;
   }
   for (int lev = 0; lev <= parent->finestLevel(); ++lev) {
@@ -889,10 +901,10 @@ PeleC::tracer_sync(Real time)
   // Writes never add a time-step constraint or decimate the sampled history.
   if (t.sample.next() == never) {
     t.flush();
-  } else if (due(t.output.next(), time)) {
+  } else if (due(t.output.next(), time, t.sample.interval)) {
     t.flush();
     t.output.skip_before(time);
-    if (due(t.output.next(), time)) {
+    if (due(t.output.next(), time, t.sample.interval)) {
       t.output.advance();
     }
   }

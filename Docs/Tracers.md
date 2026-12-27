@@ -20,6 +20,8 @@ python3 ../../../Tools/read_tracers.py tracers --batch 0 --seed 8 -o particle.cs
 
 ## 加到已有算例
 
+先确认编译所用的 PeleC 包含 `Source/Tracers.cpp` 和 `Tools/read_tracers.py`。切换 Git 分支不会更新已编好的可执行文件。建议给带粒子和不带粒子的版本各留一个编译目录，避免复用同名程序和旧目标文件。需要追踪时既要在编译时启用粒子支持，也要在输入文件里写 `tracer.enabled = 1`。省略该项或设为 0 就不会投放粒子或因为追踪而改变时间步长。
+
 GNU Make 算例保持原有的化学机理和输运模型。确认 `DIM = 2`、`USE_MPI = TRUE`、`USE_CUDA = FALSE`，在算例目录编译。已有同配置的 SUNDIALS 时可省略第一条。
 
 ```bash
@@ -49,7 +51,7 @@ tracer.output_dir = tracers
 - `record_delay` 和 `record_duration` 分别指定每批自投放起延迟多久开始记录、持续记录多久。默认立即开始且持续记录。所有窗口均含端点。超过 `max_age` 的粒子移除，默认不限制年龄。周期边界自动回绕，走出非周期边界即结束轨迹。
 - `species` 采用编译机理中的组分名，省略时写全部。每条记录占 `8 × (16 + 输出组分数)` 字节，启用压力触发后另加 24 字节。长期连续投放要控制 `max_age` 或 `seed_stop`。
 - 默认 `tracer.interpolation = weno5`、`tracer.integrator = cn`，也可分别选 `cic`、`midpoint`。
-- 投放和采样会让粗层时间步在必要时缩短到目标时刻，即便指定了 `pelec.fixed_dt`。采样越密，计算量可能越大。与无粒子结果对照时应核对实际时间步。全场 plotfile 和检查点频率独立设置。
+- 投放和采样会让粗层时间步在必要时缩短到目标时刻，即便指定了 `pelec.fixed_dt`。采样越密，计算量可能越大。与无粒子结果对照时应核对实际时间步。固定步长对照可把采样间隔、重复投放间隔和起始时刻设成粗层步长的整数倍。程序会容许时间累加产生的微小舍入误差。全场 plotfile 和检查点频率独立设置。
 
 ## 按压力开始、按温度或压力窗口结束
 

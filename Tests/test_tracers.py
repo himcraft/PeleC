@@ -86,6 +86,28 @@ def passive(directory, sod):
     print("Aligned fixed steps: flow data identical with tracers on/off")
 
 
+def aligned_clock(directory, sod):
+    # The accumulated 10 ns clock drifts relative to sample*interval. A
+    # spurious half-step or early deletion loses the final 18.04 us row.
+    for stride in (1, 2):
+        run(directory, sod, "sod-1.inp", 1, "amr.max_level=0",
+            "amr.plot_files_output=0", "amr.checkpoint_files_output=0",
+            "amr.v=0", "pelec.v=0", "pelec.sum_interval=-1",
+            "max_step=1804", "pelec.fixed_dt=1.e-8", "pelec.init_shrink=1",
+            "tracer.enabled=1", "tracer.seed_x=0.25", "tracer.p0=0.5",
+            "tracer.T_comb=0", "tracer.shock_window=5.e-6",
+            "tracer.seed_interval=1.304e-5",
+            f"tracer.sample_interval={stride}.e-8")
+        data = read(directory)
+        expected = {(i // stride, batch, 0)
+                    for batch, start in enumerate((0, 1304))
+                    for i in range(start, start+501, stride)}
+        assert data.keys() == expected
+        for (i, _, _), row in data.items():
+            assert abs(row[1] - i*stride*1.e-8) < 1.e-16
+    print("Long aligned clock: both 5 us windows include their endpoints")
+
+
 def uniform(directory, sod, alt):
     xs = [.0031, .3487, .4253, .5831, .9787]
     options = (["amr.ref_ratio=4 2", "tagging.band.end_time=0.29",
@@ -235,6 +257,7 @@ def main():
             shutil.copy(ROOT / "Exec/RegTests/Sod" / name, directory)
         shock_and_restart(directory, sod)
         passive(directory, sod)
+        aligned_clock(directory, sod)
         uniform(directory, sod, False)
         uniform(directory, sod, True)
         windows(directory, sod)
