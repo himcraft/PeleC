@@ -1,0 +1,31 @@
+# Rescaled inert Sod shock tube for checking event timing, NOT combustion.
+# Initial right state ~1394 K, shocked right state ~1989 K.
+FILE = sod-1.inp
+max_step = 200
+stop_time = 22.e-6
+geometry.prob_hi = 14.142135623731 3.535533905933
+amr.n_cell = 64 16
+amr.max_grid_size = 16
+amr.regrid_int = 2 2
+amr.plot_files_output = 0
+amr.checkpoint_files_output = 1
+amr.check_int = 20
+prob.p_l = 1.e7
+prob.rho_l = 0.002
+prob.p_r = 1.e6
+prob.rho_r = 0.00025
+pelec.init_shrink = 0.8
+
+tracer.enabled = 1
+tracer.seed_x = 1.5 7.35 7.78 8.49 13.0
+tracer.ny = 2
+tracer.thermo = pTY
+tracer.p0 = 1.e6
+tracer.pressure_rtol = 0.01
+tracer.shock_window = 10.e-6
+tracer.T_comb = 1700
+tracer.comb_window = 5.e-6
+tracer.pretrigger = 1
+tracer.sample_interval = 2.e-7
+tracer.output_interval = 2.e-6
+tracer.output_dir = tracers

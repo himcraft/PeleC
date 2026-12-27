@@ -25,6 +25,8 @@ using pelec::tracer::Point;
 using pelec::tracer::Stencil;
 using Container = amrex::AmrParticleContainer<1, 3>;
 using Particle = Container::ParticleType;
+using Tile = Container::ParticleTileType;
+enum WindowData { Trigger, Combustion, PreviousRow };
 enum IntData { Batch, Seed, Flags };
 enum Flag {
   CrossLevel = 1,
@@ -88,10 +90,67 @@ struct Schedule
   }
 };
 
+// Runtime particle attributes migrate and restart with the owning particle.
+// Allocate them only for pressure-triggered runs.
+struct Window
+{
+  Real p0 = 0;
+  Real pressure_rtol = 0.01;
+  Real shock_window = 10.e-6;
+  Real T_comb = 1700;
+  Real comb_window = 5.e-6;
+  int pretrigger = 1;
+
+  bool enabled() const { return p0 > 0; }
+
+  Real end(Real trigger, Real hot) const
+  {
+    if (trigger < 0) {
+      return never;
+    }
+    return std::min(
+      trigger + shock_window, hot < 0 ? never : hot + comb_window);
+  }
+};
+
+// Keep normal and backfilled records separately ordered for streaming reads.
+struct History
+{
+  std::vector<double> pending;
+  std::ofstream out;
+  fs::path filename;
+
+  void flush()
+  {
+    if (pending.empty()) {
+      return;
+    }
+    if (!out.is_open()) {
+      out.open(filename, std::ios::binary);
+    }
+    out.write(
+      reinterpret_cast<const char*>(pending.data()),
+      static_cast<std::streamsize>(pending.size() * sizeof(double)));
+    if (!out.flush()) {
+      amrex::Abort("Could not write tracer history: " + filename.string());
+    }
+    pending.clear();
+  }
+
+  void append(const double* row, int n)
+  {
+    pending.insert(pending.end(), row, row + n);
+    if (pending.size() * sizeof(double) >= 32 * 1024 * 1024) {
+      flush();
+    }
+  }
+};
+
 struct Tracks
 {
   std::unique_ptr<Container> pc;
-  Schedule seed, sample;
+  Schedule seed, sample, output;
+  Window window;
   int ny = 1;
   amrex::Vector<Real> xs, ys;
   Real record_delay = 0;
@@ -99,11 +158,12 @@ struct Tracks
   Real max_age = never;
   bool weno = true;
   bool cn = true;
+  bool close_eos = true;
   amrex::Vector<std::string> names;
   amrex::Vector<int> species;
   std::string root = "tracers";
   int run = 0;
-  std::ofstream out;
+  History regular, prior;
 
   std::string settings() const
   {
@@ -122,6 +182,15 @@ struct Tracks
     }
     for (const auto& name : names) {
       s << ' ' << name;
+    }
+    // Keep pre-existing checkpoints usable in explicit independent mode.
+    if (close_eos) {
+      s << " thermo=pTY";
+    }
+    if (window.enabled()) {
+      s << " window " << window.p0 << ' ' << window.pressure_rtol << ' '
+        << window.shock_window << ' ' << window.T_comb << ' '
+        << window.comb_window << ' ' << window.pretrigger;
     }
     return s.str();
   }
@@ -154,6 +223,9 @@ struct Tracks
       for (const auto& name : names) {
         header << " Y(" << name << ')';
       }
+      if (window.enabled()) {
+        header << " t_trigger t_combustion window_end";
+      }
       header << '\n';
       header.close();
       if (!header) {
@@ -161,14 +233,17 @@ struct Tracks
       }
     }
     pd::Bcast(&run, 1, pd::IOProcessorNumber());
+    regular.filename =
+      path(run) / (amrex::Concatenate("rank_", pd::MyProc(), 6) + ".bin");
+    prior.filename =
+      path(run) / (amrex::Concatenate("prior_", pd::MyProc(), 6) + ".bin");
     amrex::Print() << "Tracer history: " << path(run).string() << '\n';
   }
 
   void flush()
   {
-    if (out.is_open() && !out.flush()) {
-      amrex::Abort("Could not flush tracer history");
-    }
+    regular.flush();
+    prior.flush();
   }
 
   bool recording(Real birth, Real time) const
@@ -195,6 +270,9 @@ struct Tracks
           p.idata(Seed) = index++;
           p.idata(Flags) = 0;
           tile.push_back(p);
+          for (int c = 0; c < pc->NumRuntimeRealComps(); ++c) {
+            tile.push_back_real(c, -1);
+          }
         }
       }
     }
@@ -204,6 +282,8 @@ struct Tracks
 
   void write(
     Particle& p,
+    Tile& tile,
+    int index,
     Real time,
     int lev,
     const amrex::Geometry& geom,
@@ -223,7 +303,7 @@ each_particle(Container& pc, int lev, F action)
     for (int i = 0; i < tile.numParticles(); ++i) {
       Particle& p = particles[i];
       if (p.id().is_valid()) {
-        action(p, entry.first.first);
+        action(p, entry.first.first, tile, i);
       }
     }
   }
@@ -239,7 +319,7 @@ field_access(
 {
   auto& pc = *tracks->pc;
   int access = Empty;
-  each_particle(pc, lev, [&](Particle& p, int grid) {
+  each_particle(pc, lev, [&](Particle& p, int grid, Tile&, int) {
     if (
       access == FillGhosts ||
       (time != never && !tracks->recording(p.rdata(0), time))) {
@@ -347,9 +427,9 @@ struct Sample
   Real rho, temperature, pressure;
   std::array<Real, NUM_SPECIES> y;
 
-  bool evaluate(const Stencil& s, const amrex::Array4<const Real>& q)
+  bool
+  evaluate(const Stencil& s, const amrex::Array4<const Real>& q, bool close_eos)
   {
-    rho = s.interpolate([&](int i, int j) { return q(i, j, 0, URHO); });
     temperature =
       s.interpolate([&](int i, int j) { return q(i, j, 0, UTEMP); });
     auto eos = pele::physics::PhysicsType::eos();
@@ -373,20 +453,29 @@ struct Sample
       sum += y[n];
     }
     if (
-      !(sum > 0 && rho > 0 && temperature > 0 && pressure > 0) ||
-      !std::isfinite(sum + rho + temperature + pressure)) {
+      !(sum > 0 && temperature > 0 && pressure > 0) ||
+      !std::isfinite(sum + temperature + pressure)) {
       return false;
     }
     for (auto& value : y) {
       value /= sum;
     }
-    return true;
+    // Preserve the pressure and temperature histories used for triggering.
+    // Always use the full composition, even when writing selected species.
+    if (close_eos) {
+      eos.PYT2R(pressure, y.data(), temperature, rho);
+    } else {
+      rho = s.interpolate([&](int i, int j) { return q(i, j, 0, URHO); });
+    }
+    return std::isfinite(rho) && rho > 0;
   }
 };
 
 void
 Tracks::write(
   Particle& p,
+  Tile& tile,
+  int index,
   Real time,
   int lev,
   const amrex::Geometry& geom,
@@ -408,13 +497,15 @@ Tracks::write(
   const auto q = mf.const_array(grid);
   const Point u = s.velocity(q);
   Sample data;
-  if (!data.evaluate(s, q)) {
-    if (!weno || !data.evaluate(Stencil(x, geom, mf, grid, false), q)) {
+  if (!data.evaluate(s, q, close_eos)) {
+    if (
+      !weno ||
+      !data.evaluate(Stencil(x, geom, mf, grid, false), q, close_eos)) {
       amrex::Abort("Nonphysical tracer sample even with linear interpolation");
     }
     flags |= LinearSample;
   }
-  std::array<double, 16 + NUM_SPECIES> row{
+  std::array<double, 19 + NUM_SPECIES> row{
     double(sample.count),
     time,
     double(p.cpu()),
@@ -435,16 +526,44 @@ Tracks::write(
   for (int k : species) {
     row[n++] = data.y[k];
   }
-  if (!out.is_open()) {
-    out.open(
-      path(run) / (amrex::Concatenate("rank_", pd::MyProc(), 6) + ".bin"),
-      std::ios::binary);
-  }
-  out.write(reinterpret_cast<const char*>(row.data()), n * sizeof(double));
-  if (!out) {
-    amrex::Abort("Could not write tracer history");
-  }
   flags = 0;
+  if (window.enabled()) {
+    auto& attrs = tile.GetStructOfArrays();
+    auto& trigger = attrs.GetRealData(Trigger)[index];
+    auto& hot = attrs.GetRealData(Combustion)[index];
+    if (trigger < 0) {
+      if (data.pressure <= window.p0 * (1 + window.pressure_rtol)) {
+        if (window.pretrigger) {
+          for (int k = 0; k < n; ++k) {
+            attrs.GetRealData(PreviousRow + k)[index] = row[k];
+          }
+        }
+        return;
+      }
+      trigger = time;
+      // A snapshot saved before the pressure trigger never sets either clock.
+      // Its eventual write may happen on a different rank or after restart.
+      if (window.pretrigger && attrs.GetRealData(PreviousRow)[index] >= 0) {
+        auto backfill = row;
+        for (int k = 0; k < n; ++k) {
+          backfill[k] = attrs.GetRealData(PreviousRow + k)[index];
+        }
+        std::fill_n(backfill.data() + n, 3, -1.);
+        prior.append(backfill.data(), n + 3);
+      }
+    }
+    if (hot < 0 && window.T_comb > 0 && data.temperature >= window.T_comb) {
+      hot = time;
+    }
+    const Real end = window.end(trigger, hot);
+    row[n++] = trigger;
+    row[n++] = hot;
+    row[n++] = end;
+    if (due(end, time)) {
+      p.id().make_invalid();
+    }
+  }
+  regular.append(row.data(), n);
 }
 } // namespace
 
@@ -472,11 +591,53 @@ PeleC::tracer_setup()
   pp.query("sample_start", t.sample.start);
   pp.query("sample_stop", t.sample.stop);
   pp.get("sample_interval", t.sample.interval);
+  t.output.interval = 128 * t.sample.interval;
+  pp.query("output_interval", t.output.interval);
+  t.output.start = t.sample.start + t.output.interval;
+  if (
+    !std::isfinite(t.output.interval) ||
+    t.output.interval < t.sample.interval) {
+    amrex::Abort(
+      "tracer.output_interval must be finite and >= sample_interval");
+  }
   pp.query("record_delay", t.record_delay);
   pp.query("record_duration", t.record_duration);
   pp.query("max_age", t.max_age);
   pp.query("output_dir", t.root);
   pp.queryarr("species", t.names);
+  std::string thermo = "pTY";
+  pp.query("thermo", thermo);
+  t.close_eos = thermo == "pTY";
+  if (!t.close_eos && thermo != "independent") {
+    amrex::Abort("Use tracer.thermo=pTY|independent");
+  }
+  auto& w = t.window;
+  if (pp.query("p0", w.p0)) {
+    pp.query("pressure_rtol", w.pressure_rtol);
+    pp.query("shock_window", w.shock_window);
+    pp.query("T_comb", w.T_comb);
+    pp.query("comb_window", w.comb_window);
+    pp.query("pretrigger", w.pretrigger);
+    if (!(w.p0 > 0 && w.pressure_rtol >= 0 && w.shock_window >= 0 &&
+          w.T_comb >= 0 && w.comb_window >= 0 &&
+          std::isfinite(
+            w.p0 * (1 + w.pressure_rtol) + w.shock_window + w.T_comb +
+            w.comb_window) &&
+          (w.pretrigger == 0 || w.pretrigger == 1))) {
+      amrex::Abort(
+        "Invalid pressure or temperature window. Use pretrigger=0 or 1.");
+    }
+    if (t.record_delay != 0 || std::isfinite(t.record_duration)) {
+      amrex::Abort(
+        "Do not combine tracer.p0 with birth-relative recording windows");
+    }
+  } else if (
+    pp.contains("pressure_rtol") || pp.contains("shock_window") ||
+    pp.contains("T_comb") || pp.contains("comb_window") ||
+    pp.contains("pretrigger")) {
+    amrex::Abort(
+      "The pressure-triggered tracer window requires tracer.p0 in CGS");
+  }
   std::string interpolation = "weno5", integrator = "cn";
   pp.query("interpolation", interpolation);
   pp.query("integrator", integrator);
@@ -550,6 +711,13 @@ PeleC::tracer_init(bool restart)
     t.species.push_back(index);
   }
   t.pc = std::make_unique<Container>(parent);
+  if (t.window.enabled()) {
+    const int n = PreviousRow + t.window.pretrigger *
+                                  (16 + static_cast<int>(t.species.size()));
+    for (int c = 0; c < n; ++c) {
+      t.pc->AddRealComp();
+    }
+  }
   int previous = -1;
   if (restart) {
     const auto& dir = parent->theRestartFile();
@@ -567,6 +735,7 @@ PeleC::tracer_init(bool restart)
     t.sample.skip_before(std::max(now, t.seed.start + t.record_delay));
   }
   t.open_run(previous);
+  t.output.skip_before(state[State_Type].curTime());
   if (!restart) {
     tracer_sync(state[State_Type].curTime());
   }
@@ -641,20 +810,29 @@ PeleC::tracer_advance(int iteration)
     const int ng = stencil_radius + iteration;
     std::vector<Predictor> predictors;
     with_state(*this, access, ng, old_time, true, [&](const auto& old) {
-      each_particle(pc, level, [&](Particle& p, int grid) {
-        if (!due(new_time, p.rdata(0) + t.max_age)) {
-          p.id().make_invalid();
-          return;
-        }
-        int& flags = p.idata(Flags);
-        const Point x{p.pos(0), p.pos(1)};
-        Point u = velocity(x, geom, old, grid, flags);
-        const Point trial = shift(x, t.cn ? dt : 0.5 * dt, u, u);
-        if (!t.cn) {
-          u = velocity(trial, geom, old, grid, flags);
-        }
-        predictors.push_back({&p, grid, x, trial, u});
-      });
+      each_particle(
+        pc, level, [&](Particle& p, int grid, Tile& tile, int index) {
+          Real end = p.rdata(0) + t.max_age;
+          if (t.window.enabled()) {
+            const auto& attrs = tile.GetStructOfArrays();
+            end = std::min(
+              end, t.window.end(
+                     attrs.GetRealData(Trigger)[index],
+                     attrs.GetRealData(Combustion)[index]));
+          }
+          if (!due(new_time, end)) {
+            p.id().make_invalid();
+            return;
+          }
+          int& flags = p.idata(Flags);
+          const Point x{p.pos(0), p.pos(1)};
+          Point u = velocity(x, geom, old, grid, flags);
+          const Point trial = shift(x, t.cn ? dt : 0.5 * dt, u, u);
+          if (!t.cn) {
+            u = velocity(trial, geom, old, grid, flags);
+          }
+          predictors.push_back({&p, grid, x, trial, u});
+        });
     });
     // Do not redistribute or mutate tiles between the two time levels.
     with_state(*this, access, ng, new_time, false, [&](const auto& now) {
@@ -701,14 +879,22 @@ PeleC::tracer_sync(Real time)
       continue;
     }
     with_state(mesh, access, stencil_radius, time, false, [&](const auto& now) {
-      each_particle(*t.pc, lev, [&](Particle& p, int grid) {
-        t.write(p, time, lev, mesh.geom, now, grid);
-      });
+      each_particle(
+        *t.pc, lev, [&](Particle& p, int grid, Tile& tile, int index) {
+          t.write(p, tile, index, time, lev, mesh.geom, now, grid);
+        });
     });
   }
   t.sample.advance();
-  if (t.sample.count % 128 == 0) {
+  // Writes never add a time-step constraint or decimate the sampled history.
+  if (t.sample.next() == never) {
     t.flush();
+  } else if (due(t.output.next(), time)) {
+    t.flush();
+    t.output.skip_before(time);
+    if (due(t.output.next(), time)) {
+      t.output.advance();
+    }
   }
 }
 #endif

@@ -65,8 +65,12 @@ def shard(path, record, start, stop, batch, seed):
 def records(columns, segments, batch=None, seed=None, by_rank=False):
     record = struct.Struct(f"<{len(columns)}d")
     for folder, start, stop in segments:
-        streams = (shard(path, record, start, stop, batch, seed)
-                   for path in sorted(folder.glob("rank_*.bin")))
+        # A pre-trigger row is committed by the *following* pressure sample.
+        # On rewind its ownership follows that trigger across the checkpoint.
+        streams = (shard(path, record, max(0, start - lag),
+                         None if stop is None else stop - lag, batch, seed)
+                   for pattern, lag in (("rank_*.bin", 0), ("prior_*.bin", 1))
+                   for path in sorted(folder.glob(pattern)))
         if by_rank:
             for stream in streams:
                 yield from stream

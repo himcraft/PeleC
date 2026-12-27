@@ -136,6 +136,67 @@ def windows(directory, sod):
     print("Injection, sample windows, retirement and nonperiodic exit OK")
 
 
+def pressure_windows(directory, sod):
+    """Compare the online latch/stop rules to a scan of the unfiltered series."""
+    folder = directory / "events"
+    folder.mkdir()
+    for name in ("sod-1.inp", "tracer-window.inp"):
+        shutil.copy(ROOT / "Exec/RegTests/Sod" / name, folder)
+    inp = "tracer-window.inp"
+    lines = (folder / inp).read_text().splitlines()
+    exclude = ("tracer.p0", "tracer.pressure_rtol", "tracer.shock_window",
+               "tracer.T_comb", "tracer.comb_window", "tracer.pretrigger")
+    (folder / "all.inp").write_text(
+        "\n".join(line for line in lines if not line.startswith(exclude)) + "\n")
+    run(folder, sod, "all.inp", 2, "amr.checkpoint_files_output=0",
+        "tracer.output_interval=1.e-4")
+    all_rows = read(folder)
+    assert len(all_rows) == 1110
+    run(folder, sod, inp, 2, "amr.check_int=8")
+    data = read(folder)
+
+    def check(selected, temp, prior):
+        expected = set()
+        for seed in range(10):
+            trajectory = [all_rows[i, 0, seed] for i in range(111)]
+            first = next((i for i, row in enumerate(trajectory)
+                          if row[15] > 1.01e6), None)
+            if first is None:
+                continue
+            shock = trajectory[first][1]
+            hot = next((row[1] for row in trajectory[first:]
+                        if row[14] >= temp and row[1] <= shock + 10.e-6 + 1.e-18), -1)
+            end = min(shock + 10.e-6, hot + 5.e-6 if hot >= 0 else math.inf)
+            for i in range(max(0, first - prior), 111):
+                key = i, 0, seed
+                if trajectory[i][1] > end + 1.e-18:
+                    break
+                expected.add(key)
+                row = selected[key]
+                assert row[:17] == trajectory[i], key
+                times = (-1, -1, -1) if i < first else (
+                    shock, hot if trajectory[i][1] >= hot else -1,
+                    end if trajectory[i][1] >= hot else shock + 10.e-6)
+                assert all(math.isclose(a, b, abs_tol=1.e-18)
+                           for a, b in zip(row[17:], times)), (key, row, times)
+        assert selected.keys() == expected
+
+    check(data, 1700, 1)
+    assert data[0, 0, 0][-3:] == (0, 0, 5.e-6)
+    assert not any(s >= 8 for _, _, s in data)
+    # Rewind to the sample just before seed 2 triggers, then to a live
+    # post-combustion window. The output cadence may change on restart.
+    assert data[8, 0, 2][-3:] == (-1, -1, -1)
+    for step in (8, 16):
+        run(folder, sod, inp, 1, f"amr.restart=chk{step:05d}",
+            "amr.checkpoint_files_output=0", "tracer.output_interval=3.e-6")
+        assert read(folder) == data
+    run(folder, sod, inp, 2, "tracer.T_comb=1.e6", "tracer.pretrigger=0",
+        "amr.checkpoint_files_output=0", "tracer.output_interval=2.e-7")
+    check(read(folder), 1.e6, 0)
+    print("Pressure and temperature windows, pre-trigger, buffering and restart OK")
+
+
 def reacting(directory, tg):
     for name in ("tgreact.inp", "profiles.dat"):
         shutil.copy(ROOT / "Exec/RegTests/TGReact" / name, directory)
@@ -148,9 +209,14 @@ def reacting(directory, tg):
         "tracer.sample_interval=2.5e-8")
     data = read(directory)
     assert len(data) >= 48 and {r[7] for r in data.values()} == {0, 1}
+    # Molecular weights from the LiDryer mechanism, in its native species order.
+    weights = (2.016, 31.998, 18.015, 1.008, 15.999, 17.007, 33.006, 34.014, 28.014)
     for row in data.values():
         assert len(row) == 25 and min(row[16:]) >= 0
         assert abs(sum(row[16:]) - 1) < 1.e-12
+        inv_mw = sum(y / mw for y, mw in zip(row[16:], weights))
+        assert math.isclose(row[15], row[13] * row[14] * 8.31446261815324e7 * inv_mw,
+                            rel_tol=1.e-12)
     assert any(abs(r[10] - data[0, 0, s][10]) > 1.e-8
                for (_, _, s), r in data.items())
     print(f"TGReact, two levels, nine species: {len(data)} records OK")
@@ -172,6 +238,7 @@ def main():
         uniform(directory, sod, False)
         uniform(directory, sod, True)
         windows(directory, sod)
+        pressure_windows(directory, sod)
         if args.tgreact:
             reacting(directory, args.tgreact.resolve())
 
