@@ -1196,6 +1196,9 @@ PeleC::computeNewDt(
     }
   }
 
+#ifdef PELE_USE_TRACERS
+  tracer_limit_dt(cur_time, dt_0);
+#endif
   n_factor = 1;
   for (int i = 0; i <= finest_level; i++) {
     n_factor *= n_cycle[i];
@@ -1237,6 +1240,9 @@ PeleC::computeInitialDt(
     }
   }
 
+#ifdef PELE_USE_TRACERS
+  tracer_limit_dt(cur_time, dt_0);
+#endif
   n_factor = 1;
   for (int i = 0; i <= finest_level; i++) {
     n_factor *= n_cycle[i];
@@ -1280,6 +1286,10 @@ PeleC::post_timestep(int iteration)
 
 #ifdef PELE_USE_SOOT
   clipSootMoments(S_new, ng_pts);
+#endif
+
+#ifdef PELE_USE_TRACERS
+  tracer_advance(iteration);
 #endif
 
   // Boundary-register update: once per coarse step, from the level-0 state
@@ -1375,6 +1385,9 @@ PeleC::post_restart()
 
   if (level == 0) {
     nscbc_check_periodic_wrap();
+#ifdef PELE_USE_TRACERS
+    tracer_init(true);
+#endif
   }
 }
 
@@ -1383,6 +1396,9 @@ PeleC::postCoarseTimeStep(amrex::Real cumtime)
 {
   BL_PROFILE("PeleC::postCoarseTimeStep()");
   AmrLevel::postCoarseTimeStep(cumtime);
+#ifdef PELE_USE_TRACERS
+  tracer_sync(cumtime);
+#endif
 
   // The NSCBC counters must not stay silent: a boundary counting millions
   // of reversal fills must not look like one counting none.
@@ -1406,6 +1422,9 @@ PeleC::post_regrid(int lbase, int /*new_finest*/)
 {
   BL_PROFILE("PeleC::post_regrid()");
   fine_mask.clear();
+#ifdef PELE_USE_TRACERS
+  tracer_regrid(lbase);
+#endif
 
 #ifdef PELE_USE_SPRAY
   if (lbase == level) {
@@ -1465,6 +1484,9 @@ PeleC::post_init(amrex::Real /*stop_time*/)
 
   // Allow the user to define their own post_init functions.
   problem_post_init();
+#ifdef PELE_USE_TRACERS
+  tracer_init(false);
+#endif
 
   // After problem_post_init, as post_restart runs it after
   // problem_post_restart: the check fills ghosts through bcnormal_nscbc,

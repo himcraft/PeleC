@@ -12,6 +12,9 @@
 
 #ifdef AMREX_PARTICLES
 #include <AMReX_Particles.H>
+#if AMREX_SPACEDIM == 2 && !defined(AMREX_USE_GPU)
+#define PELE_USE_TRACERS
+#endif
 #endif
 
 #include "Filter.H"
@@ -766,6 +769,17 @@ public:
 #endif
 
 protected:
+#ifdef PELE_USE_TRACERS
+  int tracer_pending_grow = 0;
+  static void tracer_setup();
+  static void tracer_cleanup();
+  static void tracer_limit_dt(amrex::Real time, amrex::Real& dt);
+  void tracer_init(bool restart);
+  void tracer_advance(int iteration);
+  void tracer_sync(amrex::Real time);
+  void tracer_regrid(int lbase);
+  void tracer_checkpoint(const std::string& dir) const;
+#endif
   amrex::iMultiFab level_mask;
   std::array<const amrex::MultiCutFab*, AMREX_SPACEDIM> areafrac;
   std::array<const amrex::MultiCutFab*, AMREX_SPACEDIM> facecent;

@@ -254,6 +254,11 @@ PeleC::checkPoint(
   bool /*dump_old_default*/)
 {
   amrex::AmrLevel::checkPoint(dir, os, how, dump_old);
+#ifdef PELE_USE_TRACERS
+  if (level == 0) {
+    tracer_checkpoint(dir);
+  }
+#endif
 
   if (level == 0) {
     nscbc_registers_checkpoint(dir);

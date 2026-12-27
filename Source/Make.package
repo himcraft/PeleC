@@ -56,6 +56,11 @@ CEXE_headers += Geometry.H
 CEXE_headers += SparseData.H
 
 ifeq ($(USE_PARTICLES), TRUE)
+  CEXE_sources += Tracers.cpp
+  CEXE_headers += TracerInterpolation.H
+endif
+
+ifeq ($(PELE_BUILD_SPRAY), TRUE)
   CEXE_sources += Particle.cpp
 endif
 

@@ -91,6 +91,12 @@ function(build_pele_exe pele_exe_name pele_physics_lib_name)
        ${SRC_DIR}/RotSource.cpp
   )
 
+  if(PELE_ENABLE_PARTICLES)
+    target_sources(${pele_exe_name} PRIVATE
+                   ${SRC_DIR}/Tracers.cpp
+                   ${SRC_DIR}/TracerInterpolation.H)
+  endif()
+
   if(PELE_PHYSICS_ENABLE_SPRAY)
     target_sources(${pele_exe_name} PRIVATE
                    ${PELE_PROB_DIR}/SprayParticlesInitInsert.cpp

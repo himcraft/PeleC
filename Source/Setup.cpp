@@ -233,6 +233,16 @@ PeleC::variableSetUp()
   // Get options, set phys_bc
   eb_in_domain = ebInDomain();
   read_params();
+#ifdef PELE_USE_TRACERS
+  tracer_setup();
+#else
+  bool want_tracers = false;
+  amrex::ParmParse("tracer").query("enabled", want_tracers);
+  if (want_tracers) {
+    amrex::Abort("tracer.enabled requires a 2D CPU build with USE_PARTICLES=TRUE "
+                 "(CMake: PELE_ENABLE_PARTICLES=ON)");
+  }
+#endif
   check_params();
 
 #ifdef PELE_USE_MASA
@@ -748,6 +758,9 @@ PeleC::variableSetUp()
 void
 PeleC::variableCleanUp()
 {
+#ifdef PELE_USE_TRACERS
+  tracer_cleanup();
+#endif
   derive_lst.clear();
 
   desc_lst.clear();

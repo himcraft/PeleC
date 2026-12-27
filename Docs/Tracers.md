@@ -1,0 +1,77 @@
+# 二维 PeleC 在线粒子追踪
+
+粒子随计算坐标系里的流速运动，不向流场添加源项。支持二维 CPU、Cartesian、无嵌入边界的算例，可用 MPI、OpenMP、AMR 子循环和动态重划网格。默认关闭。下文以双精度为例。
+
+## 先跑一个小算例
+
+从 PeleC 根目录执行。需要已初始化的子模块、C++20 编译器和 MPI。
+
+```bash
+cmake -S . -B Build/tracer-2d -DPELE_DIM=2 -DPELE_ENABLE_PARTICLES=ON \
+    -DPELE_ENABLE_MPI=ON -DPELE_ENABLE_OPENMP=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build Build/tracer-2d -j 6 --target PeleC-Sod
+cd Exec/RegTests/Sod
+export OMP_NUM_THREADS=2
+mpiexec -n 2 ../../../Build/tracer-2d/Exec/RegTests/Sod/PeleC-Sod tracers.inp
+python3 ../../../Tools/read_tracers.py tracers --batch 0 --seed 8 -o particle.csv
+```
+
+这个例子关闭全场 plotfile，保留检查点。第一次投放的第 8 号粒子从 `x=0.52` 开始，CSV 有 21 个采样点。去掉 `--batch 0 --seed 8` 可导出全部 1,320 条。Sod 的时间、长度和压力数值只用于验证程序。
+
+## 加到已有算例
+
+GNU Make 算例保持原有的化学机理和输运模型。确认 `DIM = 2`、`USE_MPI = TRUE`、`USE_CUDA = FALSE`，在算例目录编译。已有同配置的 SUNDIALS 时可省略第一条。
+
+```bash
+make TPL USE_PARTICLES=TRUE
+make -j 6 USE_PARTICLES=TRUE
+```
+
+也可以在 GNUmakefile 引入 `Exec/Make.PeleC` 前加 `USE_PARTICLES = TRUE`。无需设置喷雾燃料数。
+
+将下面的示例加到输入文件。假设计算域内初始波面在 `x=2 cm` 附近，未反应气体从右向左流动。投放位置、时间和组分需按实际算例调整。若只投放一次，删除 `seed_interval` 和 `seed_stop` 两行。
+
+```ini
+tracer.enabled = 1
+tracer.seed_x = 2.1
+tracer.ny = 32
+tracer.seed_start = 0
+tracer.seed_interval = 1.e-6
+tracer.seed_stop = 9.e-6
+tracer.sample_interval = 1.e-8
+tracer.max_age = 5.e-6
+tracer.species = H2 O2 H2O OH
+tracer.output_dir = tracers
+```
+
+- `seed_x` 可以写多个 x 坐标。每个 x 沿 y 均匀放 `ny` 个点，默认 1 个，位于各分段中点。也可用 `tracer.seed_y = -0.5 0.5` 代替 `ny`，与所有 x 组合。坐标范围含下界、不含上界。
+- `seed_start`、`seed_stop` 控制投放。所有批次共用 `sample_start + k × sample_interval` 的采样时刻，`sample_start` 默认 0，`sample_stop` 默认不限。时刻重合时先投放再采样。
+- `record_delay` 和 `record_duration` 分别指定每批自投放起延迟多久开始记录、持续记录多久。默认立即开始且持续记录。所有窗口均含端点。超过 `max_age` 的粒子移除，默认不限制年龄。周期边界自动回绕，走出非周期边界即结束轨迹。
+- `species` 采用编译机理中的组分名，省略时写全部。每条记录占 `8 × (16 + 输出组分数)` 字节。长期连续投放要控制 `max_age` 或 `seed_stop`。
+- 默认 `tracer.interpolation = weno5`、`tracer.integrator = cn`，也可分别选 `cic`、`midpoint`。
+- 投放和采样会让粗层时间步在必要时缩短到目标时刻，即便指定了 `pelec.fixed_dt`。采样越密，计算量可能越大。与无粒子结果对照时应核对实际时间步。全场 plotfile 和检查点频率独立设置。
+
+## 读取和续算
+
+每次运行在 `tracer.output_dir` 下新建 `run_000000`、`run_000001` 等目录。每个写数据的 MPI 进程保留一个二进制分片。保留 Header 和所有分片。读取脚本只需要 Python 3 标准库。
+
+```bash
+python3 /path/to/PeleC/Tools/read_tracers.py tracers -o all.csv
+python3 /path/to/PeleC/Tools/read_tracers.py tracers --batch 2 --seed 7 -o one.csv
+```
+
+- 用 `(batch, seed)` 串起同一粒子。两者都从 0 开始，先遍历第一个 x 的所有 y，再换下一个 x。`cpu,id` 是 AMReX 出生标识，`sample` 是全局采样编号，`birth` 是投放时刻，`level` 是采样时所在层。
+- PeleC 常用 CGS 单位。时间为 s，`x,y` 为 cm，`u,v` 为 cm/s，`rho` 为 g/cm³，`T` 为 K，`p` 为 dyn/cm²，`Y(...)` 为质量分数。默认输出计算系数据。若计算系沿 x 匀速平移，且两系在零时刻重合，可在读取命令后加 `--frame-speed V`，用带符号的速度（cm/s）替换 V，附加 `x_lab=x+V*time` 和 `u_lab=u+V`。此选项不适用于变速、跳移或需要展开周期坐标的情形。
+- `flags` 可按位组合。1 表示自上次记录以来推进用到了粗层填充值，2 表示 CN 未收敛而采用显式校正值，4 表示本次采样涉及粗层填充，8 表示热力学量和组分改用线性插值，16 表示模板越过计算域边界（含周期边界）。非负组分在所有组分上归一化后按选择写出。压力突跃留给后处理判断。激波附近的峰值仍需做网格与时间分辨率检查。
+- 续算使用原有的 `amr.restart=检查点目录`。需保留原粒子参数、原轨迹目录和检查点中的 `TracerState`、`Tracers/`，可更换 MPI 进程数。无粒子状态的旧检查点不能直接恢复粒子。读取脚本默认沿最新一次运行回溯，自动排除旧分支上回滚后的数据。`--run 0` 可查看最初的运行，`--by-rank` 可减少同时打开的文件数，此时输出不按时间排序。
+- 正常退出、检查点和每 128 个采样时刻会刷新缓冲区。异常中断时请从完整检查点恢复。不同计算建议使用不同输出目录。
+
+## 回归测试
+
+从仓库根目录执行，测试在临时目录运行。仅验证 Sod 时可省略 TGReact 目标与参数。
+
+```bash
+cmake --build Build/tracer-2d -j 6 --target PeleC-Sod PeleC-TGReact
+python3 Tests/test_tracers.py Build/tracer-2d/Exec/RegTests/Sod/PeleC-Sod \
+    --tgreact Build/tracer-2d/Exec/RegTests/TGReact/PeleC-TGReact
+```
