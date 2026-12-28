@@ -33,9 +33,11 @@ enum Flag {
   CNFallback = 2,
   CoarseSample = 4,
   LinearSample = 8,
-  Boundary = 16
+  Boundary = 16,
+  ClippedY = 32
 };
 constexpr Real never = std::numeric_limits<Real>::infinity();
+constexpr Real default_negative_y_tol = 1.e-12;
 
 bool
 due(Real event, Real time, Real interval = 0)
@@ -169,6 +171,7 @@ struct Tracks
   bool weno = true;
   bool cn = true;
   bool close_eos = true;
+  Real negative_y_tol = default_negative_y_tol;
   amrex::Vector<std::string> names;
   amrex::Vector<int> species;
   std::string root = "tracers";
@@ -196,6 +199,10 @@ struct Tracks
     // Keep pre-existing checkpoints usable in explicit independent mode.
     if (close_eos) {
       s << " thermo=pTY";
+    }
+    // Older histories implicitly used the default. Preserve their restart key.
+    if (negative_y_tol != default_negative_y_tol) {
+      s << " negative_y_tol=" << negative_y_tol;
     }
     if (window.enabled()) {
       s << " window " << window.p0 << ' ' << window.pressure_rtol << ' '
@@ -437,10 +444,21 @@ struct Sample
 {
   Real rho, temperature, pressure;
   std::array<Real, NUM_SPECIES> y;
+  bool clipped;
+  bool evaluated_rho;
+
+  static bool invalid_y(Real value, Real tol)
+  {
+    return !std::isfinite(value) || value < -tol;
+  }
 
   bool
-  evaluate(const Stencil& s, const amrex::Array4<const Real>& q, bool close_eos)
+  evaluate(
+    const Stencil& s, const amrex::Array4<const Real>& q, bool close_eos,
+    Real negative_y_tol)
   {
+    // Each interpolation attempt owns its flags. Discard rejected WENO values.
+    clipped = false;
     temperature =
       s.interpolate([&](int i, int j) { return q(i, j, 0, UTEMP); });
     auto eos = pele::physics::PhysicsType::eos();
@@ -454,18 +472,24 @@ struct Sample
       return pres;
     });
     Real sum = 0;
+    bool valid = true;
     for (int n = 0; n < NUM_SPECIES; ++n) {
       y[n] = s.interpolate(
         [&](int i, int j) { return q(i, j, 0, UFS + n) / q(i, j, 0, URHO); });
-      if (y[n] < -1.e-12 || !std::isfinite(y[n])) {
-        return false;
+      if (invalid_y(y[n], negative_y_tol)) {
+        // Keep all offending values unmodified for a possible abort message.
+        valid = false;
+        continue;
       }
-      y[n] = std::max(Real(0), y[n]);
+      if (y[n] < 0) {
+        clipped = true;
+        y[n] = 0;
+      }
       sum += y[n];
     }
-    if (
-      !(sum > 0 && temperature > 0 && pressure > 0) ||
-      !std::isfinite(sum + temperature + pressure)) {
+    evaluated_rho = valid && sum > 0 && temperature > 0 && pressure > 0 &&
+                    std::isfinite(sum + temperature + pressure);
+    if (!evaluated_rho) {
       return false;
     }
     for (auto& value : y) {
@@ -508,13 +532,38 @@ Tracks::write(
   const auto q = mf.const_array(grid);
   const Point u = s.velocity(q);
   Sample data;
-  if (!data.evaluate(s, q, close_eos)) {
+  if (!data.evaluate(s, q, close_eos, negative_y_tol)) {
     if (
       !weno ||
-      !data.evaluate(Stencil(x, geom, mf, grid, false), q, close_eos)) {
-      amrex::Abort("Nonphysical tracer sample even with linear interpolation");
+      !data.evaluate(
+        Stencil(x, geom, mf, grid, false), q, close_eos, negative_y_tol)) {
+      std::ostringstream msg;
+      msg << std::setprecision(std::numeric_limits<Real>::max_digits10)
+          << "Nonphysical tracer sample even with linear interpolation"
+          << " time=" << time << " sample=" << sample.count
+          << " batch=" << p.idata(Batch) << " seed=" << p.idata(Seed)
+          << " level=" << lev << " grid=" << grid
+          << " x=" << x[0] << " y=" << x[1]
+          << " tracer.negative_y_tol=" << negative_y_tol;
+      // The output species list may omit the species that failed.
+      amrex::Vector<std::string> all_names;
+      pele::physics::eos::speciesNames<pele::physics::PhysicsType::eos_type>(
+        all_names);
+      for (int k = 0; k < NUM_SPECIES; ++k) {
+        if (Sample::invalid_y(data.y[k], negative_y_tol)) {
+          msg << " Y(" << all_names[k] << ")=" << data.y[k];
+        }
+      }
+      msg << " T=" << data.temperature << " p=" << data.pressure;
+      if (data.evaluated_rho) {
+        msg << " rho=" << data.rho;
+      }
+      amrex::Abort(msg.str());
     }
     flags |= LinearSample;
+  }
+  if (data.clipped) {
+    flags |= ClippedY;
   }
   std::array<double, 19 + NUM_SPECIES> row{
     double(sample.count),
@@ -616,6 +665,10 @@ PeleC::tracer_setup()
   pp.query("max_age", t.max_age);
   pp.query("output_dir", t.root);
   pp.queryarr("species", t.names);
+  pp.query("negative_y_tol", t.negative_y_tol);
+  if (!std::isfinite(t.negative_y_tol) || t.negative_y_tol < 0) {
+    amrex::Abort("tracer.negative_y_tol must be finite and nonnegative");
+  }
   std::string thermo = "pTY";
   pp.query("thermo", thermo);
   t.close_eos = thermo == "pTY";

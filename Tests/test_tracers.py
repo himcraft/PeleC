@@ -244,6 +244,40 @@ def reacting(directory, tg):
     print(f"TGReact, two levels, nine species: {len(data)} records OK")
 
 
+def negative_y(directory, tg):
+    # A controlled TGReact profile at t=0. No chemistry or flow advance.
+    folder = directory / "negative-y"
+    folder.mkdir()
+    inp = "tgreact.inp"
+    shutil.copy(ROOT / "Exec/RegTests/TGReact" / inp, folder)
+    with (ROOT / "Exec/RegTests/TGReact/profiles.dat").open() as f:
+        rows = list(csv.reader(f))
+    for row in rows[1:]:
+        row[6:] = ["-1e-8", "0.25", "0.75000001"] + ["0"] * 6
+    with (folder / "profiles.dat").open("w", newline="") as f:
+        csv.writer(f, lineterminator="\n").writerows(rows)
+    opts = ("max_step=0", "pelec.do_react=0", "amr.plot_files_output=0",
+            "amr.checkpoint_files_output=0", "tracer.enabled=1",
+            "tracer.seed_x=0.315", "tracer.sample_interval=1.e-8")
+    for mode in ("weno5", "cic"):
+        run(folder, tg, inp, 1, *opts, "tracer.negative_y_tol=2.e-8",
+            f"tracer.interpolation={mode}")
+        row = read(folder)[0, 0, 0]
+        assert int(row[8]) & 32 and not (int(row[8]) & 8)
+        assert row[16] == 0 and abs(sum(row[16:]) - 1) < 1.e-14
+        assert abs(row[17] - 0.25 / 1.00000001) < 1.e-14
+
+    # Even an omitted species must be named when linear interpolation fails.
+    for args, expected in [
+            (("tracer.species=O2",), "Y(H2)=-"),
+            (("tracer.negative_y_tol=-1",), "tracer.negative_y_tol must be")]:
+        result = subprocess.run(
+            ["mpiexec", "-n", "1", str(tg), inp, *opts, *args], cwd=folder,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+        assert result.returncode and expected in result.stdout, result.stdout[-3000:]
+    print("Negative mass fraction clipping, normalization and diagnostics OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sod", type=Path)
@@ -264,6 +298,7 @@ def main():
         pressure_windows(directory, sod)
         if args.tgreact:
             reacting(directory, args.tgreact.resolve())
+            negative_y(directory, args.tgreact.resolve())
 
 
 if __name__ == "__main__":
